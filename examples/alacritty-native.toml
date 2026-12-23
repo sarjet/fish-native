@@ -1,0 +1,6 @@
+# Example Alacritty config: start fish-native as the default shell.
+# Copy to %APPDATA%\alacritty\alacritty.toml or pass with --config-file.
+
+[terminal.shell]
+program = 'C:\Users\Administrator\Desktop\proj\fish\fish-native.exe'
+args = []

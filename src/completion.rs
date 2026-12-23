@@ -1,0 +1,1230 @@
+//! Tab completion, syntax highlighting, and history hints for fish-native.
+
+use crate::git;
+use crate::pathutil::{
+    current_dir_clean, display_path, executable_extensions, expand_tilde, is_executable_file,
+    quote_for_line, split_path_part,
+};
+use crate::prompt::{
+    BUILTIN_STYLE, COMMAND_STYLE, DIR_STYLE, EXE_STYLE, OPERATOR_STYLE, OPTION_STYLE, QUOTE_STYLE,
+    RESET,
+};
+use crate::shell::{BUILTINS, is_builtin};
+use rustyline::completion::{Completer, Pair};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::{Hinter, HistoryHinter};
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{Context, Helper};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+struct Cand {
+    replacement: String,
+    display: String,
+    append_space_on_unique: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PrefixAnalysis {
+    start: usize,
+    value: String,
+    quote: Option<char>,
+    words: Vec<String>,
+    redirect_target: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Connector,
+    RedirTarget,
+    RedirDup,
+}
+
+fn op_at(input: &str, i: usize) -> Option<(usize, OpKind)> {
+    let rest = &input[i..];
+    let pairs: [(&str, OpKind); 15] = [
+        ("2>&1", OpKind::RedirDup),
+        ("1>&2", OpKind::RedirDup),
+        ("2>>", OpKind::RedirTarget),
+        ("2>", OpKind::RedirTarget),
+        ("1>>", OpKind::RedirTarget),
+        ("1>", OpKind::RedirTarget),
+        ("&&", OpKind::Connector),
+        ("||", OpKind::Connector),
+        (">>", OpKind::RedirTarget),
+        (">", OpKind::RedirTarget),
+        ("<", OpKind::RedirTarget),
+        ("|", OpKind::Connector),
+        (";", OpKind::Connector),
+        ("&", OpKind::Connector),
+        ("\n", OpKind::Connector),
+    ];
+    for (p, kind) in pairs {
+        if rest.starts_with(p) {
+            return Some((p.len(), kind));
+        }
+    }
+    None
+}
+
+fn flush_token(
+    token_start: &mut Option<usize>,
+    token_buf: &mut String,
+    token_quote: &mut Option<char>,
+    words: &mut Vec<String>,
+    pending_redirect: &mut bool,
+) {
+    if token_start.take().is_some() {
+        let w = std::mem::take(token_buf);
+        *token_quote = None;
+        if *pending_redirect {
+            *pending_redirect = false;
+        } else {
+            words.push(w);
+        }
+    }
+}
+
+fn analyze_prefix(line: &str, pos: usize) -> PrefixAnalysis {
+    let prefix = &line[..pos.min(line.len())];
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut token_start: Option<usize> = None;
+    let mut token_quote: Option<char> = None;
+    let mut token_buf = String::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut pending_redirect = false;
+
+    while i < prefix.len() {
+        let c = prefix[i..].chars().next().unwrap();
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                token_buf.push(c);
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            if token_start.is_none() {
+                token_start = Some(i);
+                token_quote = Some(c);
+            }
+            quote = Some(c);
+            i += c.len_utf8();
+            continue;
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            flush_token(
+                &mut token_start,
+                &mut token_buf,
+                &mut token_quote,
+                &mut words,
+                &mut pending_redirect,
+            );
+            i += c.len_utf8();
+            continue;
+        }
+        if token_start.is_none() {
+            if let Some((n, kind)) = op_at(prefix, i) {
+                match kind {
+                    OpKind::Connector => {
+                        words.clear();
+                        pending_redirect = false;
+                    }
+                    OpKind::RedirTarget => pending_redirect = true,
+                    OpKind::RedirDup => pending_redirect = false,
+                }
+                i += n;
+                continue;
+            }
+        } else if matches!(c, '|' | '&' | ';' | '>' | '<' | '\n') {
+            flush_token(
+                &mut token_start,
+                &mut token_buf,
+                &mut token_quote,
+                &mut words,
+                &mut pending_redirect,
+            );
+            if let Some((n, kind)) = op_at(prefix, i) {
+                match kind {
+                    OpKind::Connector => {
+                        words.clear();
+                        pending_redirect = false;
+                    }
+                    OpKind::RedirTarget => pending_redirect = true,
+                    OpKind::RedirDup => pending_redirect = false,
+                }
+                i += n;
+                continue;
+            }
+        }
+        if token_start.is_none() {
+            token_start = Some(i);
+            token_quote = None;
+        }
+        token_buf.push(c);
+        i += c.len_utf8();
+    }
+
+    let (start, value, quote_out) = if token_start.is_some() {
+        (token_start.unwrap(), token_buf, quote.or(token_quote))
+    } else {
+        (pos, String::new(), None)
+    };
+    PrefixAnalysis {
+        start,
+        value,
+        quote: quote_out,
+        words,
+        redirect_target: pending_redirect,
+    }
+}
+
+fn normalize_command_word(word: &str) -> String {
+    let base = word.rsplit(['\\', '/']).next().unwrap_or(word);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(s) = lower.strip_suffix(ext) {
+            return s.to_owned();
+        }
+    }
+    lower
+}
+
+fn sanitize_cwd(cwd: &Path) -> String {
+    display_path(cwd)
+}
+
+fn expand_path_for_lookup(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '%' {
+            let mut j = i + 1;
+            if j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+                j += 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '%' {
+                    let name: String = chars[i + 1..j].iter().collect();
+                    if let Ok(val) = env::var(&name) {
+                        out.push_str(&val);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if c == '$' {
+            let mut j = i + 1;
+            let braced = j < chars.len() && chars[j] == '{';
+            if braced {
+                j += 1;
+            }
+            let start_name = j;
+            if j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+                j += 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let raw_name: String = chars[start_name..j].iter().collect();
+                let name = raw_name
+                    .strip_prefix("env:")
+                    .unwrap_or(&raw_name)
+                    .to_owned();
+                let end = if braced {
+                    if j < chars.len() && chars[j] == '}' {
+                        Some(j + 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(j)
+                };
+                if !name.is_empty() {
+                    if let Some(e) = end {
+                        if let Ok(val) = env::var(&name) {
+                            out.push_str(&val);
+                            i = e;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    expand_tilde(&out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathMode {
+    Any,
+    Dirs,
+    Executables,
+}
+
+fn complete_paths(value: &str, quote: Option<char>, mode: PathMode) -> Vec<Cand> {
+    let cwd = current_dir_clean();
+    let (dir_part, name_prefix) = split_path_part(value);
+    let expanded_dir = expand_path_for_lookup(dir_part);
+    let lookup_dir = if dir_part.is_empty() {
+        cwd.clone()
+    } else {
+        let p = PathBuf::from(&expanded_dir);
+        if p.is_absolute() || p.has_root() {
+            p
+        } else {
+            cwd.join(p)
+        }
+    };
+    let rd = match fs::read_dir(&lookup_dir) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let prefix_lower = name_prefix.to_ascii_lowercase();
+    let typed_dir = dir_part.replace('/', "\\");
+    let mut cands = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        if mode == PathMode::Dirs && !is_dir {
+            continue;
+        }
+        if mode == PathMode::Executables && !is_dir && !is_executable_file(&name) {
+            continue;
+        }
+        let mut display_text = format!("{typed_dir}{name}");
+        if is_dir {
+            display_text.push('\\');
+        }
+        let replacement = quote_for_line(&display_text, quote);
+        cands.push(Cand {
+            replacement,
+            display: display_text,
+            append_space_on_unique: !is_dir,
+        });
+    }
+    cands.sort_by(|a, b| {
+        a.display
+            .to_ascii_lowercase()
+            .cmp(&b.display.to_ascii_lowercase())
+    });
+    cands
+}
+
+fn complete_env_names(value: &str, _quote: Option<char>, strip_dollar: bool) -> Vec<Cand> {
+    let mut prefix = value;
+    let dollar = value.starts_with('$');
+    if dollar {
+        prefix = &value[1..];
+        if let Some(rest) = prefix.strip_prefix("env:") {
+            prefix = rest;
+        }
+    } else if strip_dollar {
+        if let Some(rest) = prefix.strip_prefix('$') {
+            prefix = rest;
+        }
+    }
+    let mut names: Vec<String> = env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|n| {
+            n.to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        })
+        .collect();
+    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+        .into_iter()
+        .map(|n| {
+            let rep = if dollar {
+                let mut s = String::from("$");
+                s.push_str(&n);
+                s
+            } else {
+                n.clone()
+            };
+            Cand {
+                replacement: rep,
+                display: n,
+                append_space_on_unique: true,
+            }
+        })
+        .collect()
+}
+
+fn build_command_names(path_env: &str, cwd: &Path) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if name.is_empty() {
+            return;
+        }
+        let low = name.to_ascii_lowercase();
+        if !seen.iter().any(|x| x.eq_ignore_ascii_case(&low)) {
+            seen.push(name);
+        }
+    };
+    for b in BUILTINS {
+        add((*b).to_owned());
+    }
+    let exts = executable_extensions();
+    let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    for part in path_env.split(';') {
+        let part = part.trim().trim_matches('"');
+        if !part.is_empty() {
+            dirs.push(PathBuf::from(part));
+        }
+    }
+    for d in dirs {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let is_file = fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if let Some(dot) = lower.rfind('.') {
+                let ext = &lower[dot + 1..];
+                if exts.iter().any(|x| x == ext) {
+                    add(name[..dot].to_owned());
+                    continue;
+                }
+            }
+            if !lower.contains('.') {
+                add(name);
+            }
+        }
+    }
+    seen.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    seen
+}
+
+fn git_subcommands() -> &'static [&'static str] {
+    &[
+        "add",
+        "am",
+        "archive",
+        "bisect",
+        "blame",
+        "branch",
+        "bundle",
+        "checkout",
+        "cherry-pick",
+        "clean",
+        "clone",
+        "commit",
+        "config",
+        "describe",
+        "diff",
+        "fetch",
+        "format-patch",
+        "fsck",
+        "gc",
+        "grep",
+        "init",
+        "log",
+        "merge",
+        "mv",
+        "notes",
+        "pull",
+        "push",
+        "range-diff",
+        "rebase",
+        "reflog",
+        "remote",
+        "reset",
+        "restore",
+        "revert",
+        "rm",
+        "shortlog",
+        "show",
+        "show-branch",
+        "sparse-checkout",
+        "stash",
+        "status",
+        "submodule",
+        "switch",
+        "tag",
+        "worktree",
+    ]
+}
+
+fn git_global_options() -> &'static [&'static str] {
+    &[
+        "--version",
+        "--help",
+        "--exec-path",
+        "--html-path",
+        "--man-path",
+        "--info-path",
+        "-p",
+        "--paginate",
+        "-P",
+        "--no-pager",
+        "--no-replace-objects",
+        "--bare",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "-C",
+        "-c",
+    ]
+}
+
+fn git_options_for_subcommand(sub: &str) -> &'static [&'static str] {
+    match sub {
+        "checkout" => &[
+            "-b",
+            "-B",
+            "--detach",
+            "--orphan",
+            "--track",
+            "--no-track",
+            "--force",
+            "--quiet",
+            "--merge",
+            "--conflict=",
+            "--patch",
+            "--ours",
+            "--theirs",
+        ],
+        "switch" => &[
+            "-c",
+            "-C",
+            "--create",
+            "--force-create",
+            "--detach",
+            "--orphan",
+            "--track",
+            "--no-track",
+            "--guess",
+            "--no-guess",
+            "--discard-changes",
+            "--merge",
+            "--quiet",
+        ],
+        "branch" => &[
+            "-a",
+            "--all",
+            "-r",
+            "--remotes",
+            "-v",
+            "-vv",
+            "--verbose",
+            "-d",
+            "--delete",
+            "-D",
+            "-m",
+            "--move",
+            "-M",
+            "-c",
+            "--copy",
+            "-C",
+            "--list",
+            "--show-current",
+            "--contains",
+            "--merged",
+            "--no-merged",
+            "-f",
+            "--force",
+            "--set-upstream-to=",
+            "-u",
+            "--unset-upstream",
+            "--sort=",
+            "--format=",
+        ],
+        "log" => &[
+            "--oneline",
+            "--graph",
+            "--decorate",
+            "--all",
+            "--stat",
+            "--patch",
+            "-p",
+            "--name-only",
+            "--name-status",
+            "--relative-date",
+            "--pretty=",
+            "--format=",
+            "--abbrev-commit",
+            "--follow",
+            "--first-parent",
+            "-n",
+            "--max-count=",
+            "--since=",
+            "--until=",
+            "--author=",
+            "--grep=",
+        ],
+        "diff" => &[
+            "--staged",
+            "--cached",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--patch",
+            "-p",
+            "--word-diff",
+            "--color",
+            "--no-color",
+            "--check",
+            "--summary",
+            "--unified=",
+            "-U",
+            "--raw",
+            "--exit-code",
+            "--quiet",
+        ],
+        "status" => &[
+            "--short",
+            "-s",
+            "--branch",
+            "-b",
+            "--porcelain",
+            "--long",
+            "--untracked-files=all",
+            "--ignored",
+            "--porcelain=v1",
+            "--porcelain=v2",
+        ],
+        "add" => &[
+            "-A",
+            "--all",
+            "-u",
+            "--update",
+            "-p",
+            "--patch",
+            "-n",
+            "--dry-run",
+            "-f",
+            "--force",
+            "--chmod=",
+            "--renormalize",
+        ],
+        "commit" => &[
+            "-a",
+            "--all",
+            "-m",
+            "--message=",
+            "--amend",
+            "--no-edit",
+            "-F",
+            "--file=",
+            "--allow-empty",
+            "--signoff",
+            "-s",
+            "--verbose",
+            "-v",
+            "-q",
+            "--quiet",
+            "--reset-author",
+            "--date=",
+        ],
+        "push" => &[
+            "-u",
+            "--set-upstream",
+            "--force",
+            "-f",
+            "--force-with-lease",
+            "--dry-run",
+            "-n",
+            "--tags",
+            "--delete",
+            "-d",
+            "--all",
+            "--follow-tags",
+            "--porcelain",
+        ],
+        "pull" => &[
+            "--rebase",
+            "-r",
+            "--no-rebase",
+            "--ff-only",
+            "--no-ff",
+            "--squash",
+            "--autostash",
+            "--all",
+            "-q",
+            "--quiet",
+            "--verbose",
+            "-v",
+        ],
+        "fetch" => &[
+            "--all",
+            "--prune",
+            "-p",
+            "--tags",
+            "--depth=",
+            "--unshallow",
+            "--dry-run",
+            "-n",
+            "-v",
+            "--verbose",
+        ],
+        "stash" => &[
+            "push", "pop", "apply", "list", "show", "drop", "clear", "branch", "save",
+        ],
+        "remote" => &[
+            "-v",
+            "--verbose",
+            "add",
+            "remove",
+            "rm",
+            "rename",
+            "set-url",
+            "show",
+            "prune",
+            "update",
+        ],
+        "reset" => &[
+            "--soft", "--mixed", "--hard", "--keep", "--merge", "--quiet", "-q", "--",
+        ],
+        "restore" => &[
+            "--staged",
+            "-S",
+            "--worktree",
+            "-W",
+            "--source=",
+            "-s",
+            "--patch",
+            "-p",
+            "--ours",
+            "--theirs",
+        ],
+        "grep" => &[
+            "-n",
+            "-i",
+            "-r",
+            "-E",
+            "-F",
+            "-w",
+            "-l",
+            "--line-number",
+            "--ignore-case",
+            "--recursive",
+            "--color=",
+        ],
+        _ => &[],
+    }
+}
+
+fn is_branch_subcommand(sub: &str) -> bool {
+    matches!(
+        sub,
+        "checkout"
+            | "switch"
+            | "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "revert"
+            | "merge-base"
+            | "reset"
+            | "branch"
+            | "show-branch"
+            | "rev-parse"
+    )
+}
+
+fn git_subcommand_index(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(
+            a.as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn git_option_takes_value(a: &str) -> bool {
+    matches!(
+        a,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--super-prefix"
+            | "--config-env"
+    )
+}
+
+fn filter_string_cands(items: &[&str], prefix: &str, append_space: bool) -> Vec<Cand> {
+    let p = prefix.to_ascii_lowercase();
+    let mut out: Vec<Cand> = items
+        .iter()
+        .filter(|s| s.to_ascii_lowercase().starts_with(&p))
+        .map(|s| Cand {
+            replacement: (*s).to_owned(),
+            display: (*s).to_owned(),
+            append_space_on_unique: append_space,
+        })
+        .collect();
+    out.sort_by(|a, b| a.replacement.cmp(&b.replacement));
+    out
+}
+
+fn filter_names(items: Vec<String>, prefix: &str, append_space: bool) -> Vec<Cand> {
+    let p = prefix.to_ascii_lowercase();
+    let mut out: Vec<Cand> = items
+        .into_iter()
+        .filter(|s| s.to_ascii_lowercase().starts_with(&p))
+        .map(|s| Cand {
+            replacement: s.clone(),
+            display: s,
+            append_space_on_unique: append_space,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.display
+            .to_ascii_lowercase()
+            .cmp(&b.display.to_ascii_lowercase())
+    });
+    out.dedup_by(|a, b| a.replacement.eq_ignore_ascii_case(&b.replacement));
+    out
+}
+
+fn git_branch_candidates(cwd: &Path, prefix: &str) -> Vec<Cand> {
+    let mut names = git::local_branches(cwd);
+    names.extend(git::remote_branches(cwd));
+    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let p = prefix.to_ascii_lowercase();
+    let mut out: Vec<Cand> = names
+        .into_iter()
+        .filter(|b| b.to_ascii_lowercase().starts_with(&p))
+        .map(|b| Cand {
+            replacement: b.clone(),
+            display: b,
+            append_space_on_unique: true,
+        })
+        .collect();
+    if out.is_empty() {
+        let mut tags = git::tags(cwd);
+        tags.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        out = tags
+            .into_iter()
+            .filter(|t| t.to_ascii_lowercase().starts_with(&p))
+            .map(|t| Cand {
+                replacement: t.clone(),
+                display: t,
+                append_space_on_unique: true,
+            })
+            .collect();
+    }
+    out
+}
+
+fn git_complete(a: &PrefixAnalysis, cwd: &Path) -> Vec<Cand> {
+    let args = &a.words[1..];
+    let prefix = a.value.as_str();
+    if let Some(last) = args.last() {
+        if git_option_takes_value(last) {
+            return complete_paths(prefix, a.quote, PathMode::Dirs);
+        }
+    }
+    let Some(sub_idx) = git_subcommand_index(args) else {
+        if prefix.starts_with('-') {
+            return filter_string_cands(git_global_options(), prefix, true);
+        }
+        return filter_string_cands(git_subcommands(), prefix, true);
+    };
+    let sub = normalize_command_word(&args[sub_idx]);
+    if prefix.starts_with('-') {
+        return filter_string_cands(git_options_for_subcommand(&sub), prefix, true);
+    }
+    if is_branch_subcommand(&sub) {
+        return git_branch_candidates(cwd, prefix);
+    }
+    if matches!(sub.as_str(), "log" | "diff" | "show" | "blame") {
+        if prefix.contains('\\') || prefix.contains('/') || prefix.starts_with('.') {
+            return complete_paths(prefix, a.quote, PathMode::Any);
+        }
+        let cands = git_branch_candidates(cwd, prefix);
+        if !cands.is_empty() {
+            return cands;
+        }
+        return complete_paths(prefix, a.quote, PathMode::Any);
+    }
+    complete_paths(prefix, a.quote, PathMode::Any)
+}
+
+/// Highlighter state plus a small cache of command names discovered on PATH.
+pub struct ShellHelper {
+    pub color: bool,
+    cmd_cache: RefCell<Option<(String, Vec<String>)>>,
+}
+
+impl ShellHelper {
+    pub fn new(color: bool) -> Self {
+        Self {
+            color,
+            cmd_cache: RefCell::new(None),
+        }
+    }
+
+    fn all_commands(&self) -> Vec<String> {
+        let path_env = env::var("PATH").unwrap_or_default();
+        let cwd = current_dir_clean();
+        let key = format!("{}|{}", path_env, sanitize_cwd(&cwd));
+        {
+            let cache = self.cmd_cache.borrow();
+            if let Some((k, v)) = cache.as_ref() {
+                if *k == key {
+                    return v.clone();
+                }
+            }
+        }
+        let list = build_command_names(&path_env, &cwd);
+        *self.cmd_cache.borrow_mut() = Some((key, list.clone()));
+        list
+    }
+}
+
+fn finish(cands: Vec<Cand>) -> Vec<Pair> {
+    let unique = cands.len() == 1;
+    cands
+        .into_iter()
+        .map(|mut c| {
+            if unique && c.append_space_on_unique {
+                c.replacement.push(' ');
+            }
+            Pair {
+                display: c.display,
+                replacement: c.replacement,
+            }
+        })
+        .collect()
+}
+
+impl Completer for ShellHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let a = analyze_prefix(line, pos);
+        let cwd = current_dir_clean();
+        let cands: Vec<Cand> = if a.redirect_target {
+            complete_paths(&a.value, a.quote, PathMode::Any)
+        } else if a.words.is_empty() {
+            if a.value.starts_with('$') {
+                complete_env_names(&a.value, a.quote, true)
+            } else if a.value.contains('\\') || a.value.contains('/') || a.value.starts_with('.') {
+                complete_paths(&a.value, a.quote, PathMode::Executables)
+            } else {
+                let names = self.all_commands();
+                filter_names(names, &a.value, true)
+            }
+        } else {
+            let cmd = normalize_command_word(&a.words[0]);
+            if cmd == "git" {
+                git_complete(&a, &cwd)
+            } else if cmd == "cd" {
+                complete_paths(&a.value, a.quote, PathMode::Dirs)
+            } else if matches!(cmd.as_str(), "set" | "export" | "unset") {
+                if a.value.starts_with('$') {
+                    complete_env_names(&a.value, a.quote, true)
+                } else if a.value.starts_with('-') {
+                    Vec::new()
+                } else {
+                    complete_env_names(&a.value, a.quote, false)
+                }
+            } else if (cmd == "type" || cmd == "which") && a.words.len() == 1 {
+                let names = self.all_commands();
+                filter_names(names, &a.value, true)
+            } else if a.value.starts_with('$') {
+                complete_env_names(&a.value, a.quote, true)
+            } else {
+                complete_paths(&a.value, a.quote, PathMode::Any)
+            }
+        };
+        Ok((a.start, finish(cands)))
+    }
+}
+
+fn operator_highlight_at(chars: &[char], i: usize) -> Option<(usize, bool)> {
+    let rest: String = chars[i..].iter().take(4).collect();
+    let ops: [(&str, bool); 15] = [
+        ("2>&1", false),
+        ("1>&2", false),
+        ("2>>", false),
+        ("2>", false),
+        ("1>>", false),
+        ("1>", false),
+        ("&&", true),
+        ("||", true),
+        (">>", false),
+        (">", false),
+        ("<", false),
+        ("|", true),
+        (";", true),
+        ("&", true),
+        ("\n", true),
+    ];
+    for (op, conn) in ops {
+        if rest.starts_with(op) {
+            return Some((op.chars().count(), conn));
+        }
+    }
+    None
+}
+
+/// Syntax highlight a single line; returned string must have the same visible width.
+pub fn highlight_line(line: &str, color: bool) -> String {
+    if !color || line.is_empty() {
+        return line.to_owned();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut expect_command = true;
+    while i < len {
+        let c = chars[i];
+        if c == ' ' || c == '\t' || c == '\r' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            out.push('\n');
+            expect_command = true;
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let start = i;
+            i += 1;
+            while i < len && chars[i] != c {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            out.push_str(QUOTE_STYLE);
+            for ch in &chars[start..i] {
+                out.push(*ch);
+            }
+            out.push_str(RESET);
+            expect_command = false;
+            continue;
+        }
+        if let Some((n, conn)) = operator_highlight_at(&chars, i) {
+            out.push_str(OPERATOR_STYLE);
+            for ch in &chars[i..i + n] {
+                out.push(*ch);
+            }
+            out.push_str(RESET);
+            i += n;
+            if conn {
+                expect_command = true;
+            }
+            continue;
+        }
+        let start = i;
+        while i < len
+            && !matches!(
+                chars[i],
+                ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '>' | '<' | '\'' | '"'
+            )
+        {
+            i += 1;
+        }
+        if i == start {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let word: String = chars[start..i].iter().collect();
+        let style = if expect_command {
+            if is_builtin(&word) {
+                BUILTIN_STYLE
+            } else {
+                COMMAND_STYLE
+            }
+        } else if word.starts_with('-') {
+            OPTION_STYLE
+        } else {
+            ""
+        };
+        if style.is_empty() {
+            out.push_str(&word);
+        } else {
+            out.push_str(style);
+            out.push_str(&word);
+            out.push_str(RESET);
+        }
+        expect_command = false;
+    }
+    out
+}
+
+impl Highlighter for ShellHelper {
+    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        if self.color {
+            Cow::Owned(highlight_line(line, true))
+        } else {
+            Cow::Borrowed(line)
+        }
+    }
+
+    fn highlight_candidate<'c>(
+        &self,
+        candidate: &'c str,
+        _completion: rustyline::CompletionType,
+    ) -> Cow<'c, str> {
+        if self.color && candidate.ends_with('\\') {
+            Cow::Owned(format!("{DIR_STYLE}{candidate}{RESET}"))
+        } else if self.color && is_executable_file(candidate) {
+            Cow::Owned(format!("{EXE_STYLE}{candidate}{RESET}"))
+        } else {
+            Cow::Borrowed(candidate)
+        }
+    }
+
+    fn highlight_char(
+        &self,
+        line: &str,
+        _pos: usize,
+        _kind: rustyline::highlight::CmdKind,
+    ) -> bool {
+        self.color && !line.is_empty()
+    }
+}
+
+impl Hinter for ShellHelper {
+    type Hint = String;
+    fn hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<String> {
+        HistoryHinter::new().hint(line, pos, ctx)
+    }
+}
+
+impl Validator for ShellHelper {
+    fn validate(&self, _ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        Ok(ValidationResult::Valid(None))
+    }
+}
+
+impl Helper for ShellHelper {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        chars.next();
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn analysis_tokens() {
+        let a = analyze_prefix("git checkout ma", 16);
+        assert_eq!(a.start, 13);
+        assert_eq!(a.value, "ma");
+        assert_eq!(a.words, vec!["git", "checkout"]);
+        let line = "cd \"C:\\Program Files\\";
+        let a = analyze_prefix(line, line.len());
+        assert_eq!(a.value, "C:\\Program Files\\");
+        assert_eq!(a.quote, Some('"'));
+    }
+
+    #[test]
+    fn analysis_redirect_target() {
+        let a = analyze_prefix("echo hi > out", 13);
+        assert_eq!(a.value, "out");
+        assert!(a.redirect_target);
+        assert_eq!(a.words, vec!["echo", "hi"]);
+    }
+
+    #[test]
+    fn highlighter_same_width() {
+        let line = r#"git commit -m "fix a b" | cat"#;
+        let h = highlight_line(line, true);
+        assert!(h.contains("\x1b["));
+        assert_eq!(strip_ansi(&h), line);
+        assert_eq!(highlight_line(line, false), line);
+    }
+
+    #[test]
+    fn command_name_normalize() {
+        assert_eq!(normalize_command_word("git"), "git");
+        assert_eq!(
+            normalize_command_word(r"C:\Program Files\Git\cmd\git.exe"),
+            "git"
+        );
+        assert_eq!(normalize_command_word("GIT.CMD"), "git");
+    }
+
+    #[test]
+    fn git_subcommand_skips_global_options() {
+        let args = vec!["-C".to_owned(), "repo".to_owned(), "checkout".to_owned()];
+        assert_eq!(git_subcommand_index(&args), Some(2));
+        let args = vec![
+            "-c".to_owned(),
+            "user.name=x".to_owned(),
+            "status".to_owned(),
+        ];
+        assert_eq!(git_subcommand_index(&args), Some(2));
+        let args = vec!["--no-pager".to_owned(), "log".to_owned()];
+        assert_eq!(git_subcommand_index(&args), Some(1));
+    }
+}

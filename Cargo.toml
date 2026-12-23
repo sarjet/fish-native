@@ -1,0 +1,16 @@
+[package]
+name = "fish-native"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight native Windows fish-style shell written in Rust (no MSYS/Cygwin)"
+license = "MIT"
+
+[dependencies]
+rustyline = "19.0.0"
+unicode-width = "0.2.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
