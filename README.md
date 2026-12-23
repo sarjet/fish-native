@@ -5,7 +5,7 @@
 - 仓库分支：`native-win`（独立仓库 `fish-native/`，原来的 `fish-shell/` 和 MSYS fish 4.9 不受影响）
 - 版本：0.1.0
 - 平台：Windows x64（MSVC 工具链，静态 CRT，单文件约 1 MB）
-- 依赖：仅 Windows 系统 DLL（KERNEL32、USER32、advapi32、ntdll、api-ms-win-core-synch-l1-2-0）；**不需要 msys-2.0.dll，也没有 Cygwin 运行时**
+- 依赖：仅 Windows 系统 DLL（KERNEL32、USER32、advapi32、ntdll、api-ms-win-core-synch-l1-2-0、bcryptprimitives）；**不需要 msys-2.0.dll，也没有 Cygwin 运行时**
 
 ## 快速开始
 
