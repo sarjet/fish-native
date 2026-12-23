@@ -1,16 +1,100 @@
 //! Minimal Win32 console setup for fish-native (no external crates needed).
 
+/// Key pressed while the built-in directory picker owns the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKey {
+    Tab,
+    BackTab,
+    Enter,
+    Escape,
+    Interrupt,
+    Resize,
+    Char(char),
+    Other,
+}
+
 #[cfg(windows)]
 mod win {
+    use super::PickerKey;
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
     type Bool = i32;
     type Dword = u32;
 
+    const STD_INPUT_HANDLE: Dword = 0u32.wrapping_sub(10);
     const STD_OUTPUT_HANDLE: Dword = 0u32.wrapping_sub(11);
+    const ENABLE_PROCESSED_INPUT: Dword = 0x0001;
+    const ENABLE_LINE_INPUT: Dword = 0x0002;
+    const ENABLE_ECHO_INPUT: Dword = 0x0004;
+    const ENABLE_WINDOW_INPUT: Dword = 0x0008;
+    const ENABLE_EXTENDED_FLAGS: Dword = 0x0080;
     const ENABLE_PROCESSED_OUTPUT: Dword = 0x0001;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: Dword = 0x0004;
+
+    const KEY_EVENT: u16 = 0x0001;
+    const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+
+    const SHIFT_PRESSED: Dword = 0x0010;
+    const LEFT_CTRL_PRESSED: Dword = 0x0008;
+    const RIGHT_CTRL_PRESSED: Dword = 0x0004;
+
+    const VK_BACK: u16 = 0x08;
+    const VK_TAB: u16 = 0x09;
+    const VK_RETURN: u16 = 0x0D;
+    const VK_ESCAPE: u16 = 0x1B;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ConsoleScreenBufferInfo {
+        size: Coord,
+        cursor: Coord,
+        attributes: u16,
+        window: SmallRect,
+        max_window: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct KeyEventRecord {
+        key_down: i32,
+        repeat_count: u16,
+        virtual_key_code: u16,
+        virtual_scan_code: u16,
+        unicode_char: u16,
+        control_key_state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputEvent {
+        key_event: KeyEventRecord,
+        _raw: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InputRecord {
+        event_type: u16,
+        _padding: u16,
+        event: InputEvent,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -22,6 +106,16 @@ mod win {
         fn SetConsoleCtrlHandler(
             handler: Option<unsafe extern "system" fn(Dword) -> Bool>,
             add: Bool,
+        ) -> Bool;
+        fn ReadConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: Dword,
+            lp_number_of_events_read: *mut Dword,
+        ) -> Bool;
+        fn GetConsoleScreenBufferInfo(
+            h_console_output: Handle,
+            lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
         ) -> Bool;
     }
 
@@ -63,6 +157,129 @@ mod win {
             SetConsoleOutputCP(65001);
             SetConsoleCP(65001);
         }
+    }
+
+    /// Current visible console window size as (rows, columns).
+    pub fn console_size() -> (usize, usize) {
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle.is_null() || handle as usize == usize::MAX {
+                return (30, 100);
+            }
+            let mut info: ConsoleScreenBufferInfo = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
+                return (30, 100);
+            }
+            let cols = i32::from(info.window.right) - i32::from(info.window.left) + 1;
+            let rows = i32::from(info.window.bottom) - i32::from(info.window.top) + 1;
+            (rows.max(6) as usize, cols.max(20) as usize)
+        }
+    }
+
+    /// Raw console keyboard input used only while the directory picker is open.
+    pub struct PickerConsole {
+        handle: Handle,
+        original_mode: Dword,
+    }
+
+    impl PickerConsole {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                if handle.is_null() || handle as usize == usize::MAX {
+                    return None;
+                }
+                let mut mode: Dword = 0;
+                if GetConsoleMode(handle, &mut mode) == 0 {
+                    return None;
+                }
+                let raw = (mode
+                    & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                    | ENABLE_EXTENDED_FLAGS
+                    | ENABLE_WINDOW_INPUT;
+                if SetConsoleMode(handle, raw) == 0 {
+                    return None;
+                }
+                Some(Self {
+                    handle,
+                    original_mode: mode,
+                })
+            }
+        }
+
+        pub fn read_key(&mut self) -> PickerKey {
+            loop {
+                let mut rec: InputRecord = unsafe { std::mem::zeroed() };
+                let mut count: Dword = 0;
+                let ok = unsafe { ReadConsoleInputW(self.handle, &mut rec, 1, &mut count) };
+                if ok == 0 || count == 0 {
+                    return PickerKey::Other;
+                }
+                if rec.event_type == WINDOW_BUFFER_SIZE_EVENT {
+                    return PickerKey::Resize;
+                }
+                if rec.event_type != KEY_EVENT {
+                    continue;
+                }
+                let key = unsafe { rec.event.key_event };
+                if key.key_down == 0 {
+                    continue;
+                }
+                let ctrl = key.control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
+                let shift = key.control_key_state & SHIFT_PRESSED != 0;
+                if key.unicode_char == 3 || (key.virtual_key_code == b'C' as u16 && ctrl) {
+                    return PickerKey::Interrupt;
+                }
+                match key.virtual_key_code {
+                    VK_TAB => {
+                        return if shift {
+                            PickerKey::BackTab
+                        } else {
+                            PickerKey::Tab
+                        };
+                    }
+                    VK_RETURN => return PickerKey::Enter,
+                    VK_ESCAPE => return PickerKey::Escape,
+                    VK_BACK => return PickerKey::Char('\x08'),
+                    _ => {}
+                }
+                if key.unicode_char != 0 {
+                    if let Some(c) = char::from_u32(u32::from(key.unicode_char)) {
+                        return PickerKey::Char(c);
+                    }
+                }
+                return PickerKey::Other;
+            }
+        }
+    }
+
+    impl Drop for PickerConsole {
+        fn drop(&mut self) {
+            unsafe {
+                SetConsoleMode(self.handle, self.original_mode);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::{PickerConsole, console_size};
+
+#[cfg(not(windows))]
+pub fn console_size() -> (usize, usize) {
+    (30, 100)
+}
+
+#[cfg(not(windows))]
+pub struct PickerConsole;
+
+#[cfg(not(windows))]
+impl PickerConsole {
+    pub fn new() -> Option<Self> {
+        None
+    }
+    pub fn read_key(&mut self) -> PickerKey {
+        PickerKey::Other
     }
 }
 

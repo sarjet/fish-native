@@ -920,6 +920,58 @@ impl ShellHelper {
     }
 }
 
+/// One candidate shown by the interactive cd directory picker.
+#[derive(Debug, Clone)]
+pub struct DirPickCandidate {
+    pub replacement: String,
+    pub display: String,
+}
+
+/// State needed by the interactive directory picker.
+#[derive(Debug, Clone)]
+pub struct DirPickRequest {
+    pub line: String,
+    pub start: usize,
+    pub candidates: Vec<DirPickCandidate>,
+}
+
+/// Return a picker request when Tab was pressed on a cd directory completion
+/// with more than one candidate and the cursor is at the end of the line.
+pub fn dir_pick_request(line: &str, pos: usize) -> Option<DirPickRequest> {
+    if pos != line.len() {
+        return None;
+    }
+    let a = analyze_prefix(line, pos);
+    if a.redirect_target || a.words.is_empty() {
+        return None;
+    }
+    if normalize_command_word(&a.words[0]) != "cd" {
+        return None;
+    }
+    let cands = complete_paths(&a.value, a.quote, PathMode::Dirs);
+    if cands.len() <= 1 {
+        return None;
+    }
+    let mut candidates: Vec<DirPickCandidate> = cands
+        .into_iter()
+        .map(|c| DirPickCandidate {
+            replacement: c.replacement,
+            display: c.display,
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.display
+            .to_ascii_lowercase()
+            .cmp(&b.display.to_ascii_lowercase())
+            .then_with(|| a.display.cmp(&b.display))
+    });
+    Some(DirPickRequest {
+        line: line.to_owned(),
+        start: a.start,
+        candidates,
+    })
+}
+
 fn finish(cands: Vec<Cand>) -> Vec<Pair> {
     let unique = cands.len() == 1;
     cands
@@ -1226,5 +1278,30 @@ mod tests {
         assert_eq!(git_subcommand_index(&args), Some(2));
         let args = vec!["--no-pager".to_owned(), "log".to_owned()];
         assert_eq!(git_subcommand_index(&args), Some(1));
+    }
+
+    #[test]
+    fn dir_pick_request_collects_sorted_dirs() {
+        let base =
+            std::env::temp_dir().join(format!("fish-native-dirpick-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["gamma", "beta", "alpha"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        let line = format!("cd {}\\", base.display());
+        let req = dir_pick_request(&line, line.len()).expect("picker request");
+        let names: Vec<&str> = req.candidates.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(names.len(), 3);
+        assert!(names[0].ends_with("alpha\\"));
+        assert!(names[1].ends_with("beta\\"));
+        assert!(names[2].ends_with("gamma\\"));
+        assert_eq!(req.start, 3);
+        assert!(req.candidates[0].replacement.ends_with("alpha\\"));
+
+        let single = format!("cd {}\\al", base.display());
+        assert!(dir_pick_request(&single, single.len()).is_none());
+        let non_cd = format!("git add {}\\", base.display());
+        assert!(dir_pick_request(&non_cd, non_cd.len()).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,4 +1,5 @@
 mod completion;
+mod dirpicker;
 mod git;
 mod parser;
 mod pathutil;
@@ -7,14 +8,18 @@ mod shell;
 mod term;
 
 use completion::ShellHelper;
-use rustyline::Editor;
 use rustyline::config::{ColorMode, CompletionType, Config};
 use rustyline::error::ReadlineError;
+use rustyline::{
+    Cmd, ConditionalEventHandler, Editor, Event, EventContext, EventHandler, KeyCode, KeyEvent,
+    Modifiers, RepeatCount,
+};
 use shell::Shell;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,11 +42,19 @@ Options:
       --no-color            Disable ANSI colors
 
 Interactive keys:
-  Tab / Tab Tab   complete commands, paths, git subcommands and branches
+  Tab             complete commands, paths, git subcommands and branches
+  Shift+Tab       previous candidate in the cd directory menu
+  Enter / Esc     accept / cancel the cd directory menu
   Up / Down       history
   Ctrl+C          cancel the current line / interrupt a child process
   Ctrl+D          exit an empty line
   Ctrl+L          clear screen
+
+cd directory menu (opened by Tab when cd has multiple directory candidates):
+  Tab             complete the next directory (white selected bar)
+  Shift+Tab       go back to the previous directory
+  Enter           accept the selected directory and run cd
+  Esc             back to the editor with the original input
 
 Builtins:
   cd pwd echo set export unset exit clear cls help ls dir ll cat type which mkdir true false
@@ -64,6 +77,32 @@ fn history_path() -> Option<PathBuf> {
         return Some(PathBuf::from(local).join("fish-native").join("history"));
     }
     env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".fish-native").join("history"))
+}
+
+/// Tab handler: for a multi-candidate cd completion it hands control to the
+/// interactive directory picker instead of showing the plain candidate list.
+/// Every other Tab keeps the normal rustyline completion behavior.
+#[derive(Clone)]
+struct DirTabHandler {
+    pending: Arc<Mutex<Option<completion::DirPickRequest>>>,
+}
+
+impl ConditionalEventHandler for DirTabHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        ctx: &EventContext,
+    ) -> Option<Cmd> {
+        if let Some(request) = completion::dir_pick_request(ctx.line(), ctx.pos()) {
+            if let Ok(mut slot) = self.pending.lock() {
+                *slot = Some(request);
+                return Some(Cmd::Interrupt);
+            }
+        }
+        None
+    }
 }
 
 struct Options {
@@ -221,6 +260,21 @@ fn run_interactive(color: bool) -> i32 {
     };
     editor.set_helper(Some(ShellHelper::new(color)));
 
+    // Tab on a cd completion with multiple directories opens our own
+    // one-by-one picker (white selection bar, Tab next, Shift+Tab previous).
+    let pending_tab: Arc<Mutex<Option<completion::DirPickRequest>>> = Arc::new(Mutex::new(None));
+    let tab_handler = DirTabHandler {
+        pending: pending_tab.clone(),
+    };
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Tab, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(tab_handler.clone())),
+    );
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Char('I'), Modifiers::CTRL),
+        EventHandler::Conditional(Box::new(tab_handler)),
+    );
+
     let hist = history_path();
     if let Some(p) = &hist {
         if let Some(parent) = p.parent() {
@@ -240,10 +294,16 @@ fn run_interactive(color: bool) -> i32 {
         );
     }
 
+    let mut pending_initial: Option<String> = None;
     loop {
         let cwd = pathutil::current_dir_clean();
         let prompt = prompt::build_prompt(&cwd, shell.last_status, color);
-        match editor.readline(&prompt) {
+        let read_result = if let Some(initial) = pending_initial.take() {
+            editor.readline_with_initial(&prompt, (initial.as_str(), ""))
+        } else {
+            editor.readline(&prompt)
+        };
+        match read_result {
             Ok(line) => {
                 if line.trim().is_empty() {
                     continue;
@@ -261,8 +321,36 @@ fn run_interactive(color: bool) -> i32 {
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                shell.last_status = 130;
-                println!();
+                let request = pending_tab.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(request) = request {
+                    match dirpicker::run(request, &prompt, color) {
+                        dirpicker::PickerOutcome::Execute(line) => {
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            let _ = editor.add_history_entry(line.as_str());
+                            if let Some(p) = &hist {
+                                let _ = editor.save_history(p);
+                            }
+                            shell.execute_line(&line);
+                            if let Some(code) = shell.should_exit.take() {
+                                if let Some(p) = &hist {
+                                    let _ = editor.save_history(p);
+                                }
+                                return code;
+                            }
+                        }
+                        dirpicker::PickerOutcome::Edit(line) => {
+                            pending_initial = Some(line);
+                        }
+                        dirpicker::PickerOutcome::Cancelled => {
+                            shell.last_status = 130;
+                        }
+                    }
+                } else {
+                    shell.last_status = 130;
+                    println!();
+                }
             }
             Err(ReadlineError::Eof) => {
                 println!();
@@ -278,6 +366,7 @@ fn run_interactive(color: bool) -> i32 {
             }
         }
     }
+
     if let Some(p) = &hist {
         let _ = editor.save_history(p);
     }
