@@ -1,8 +1,8 @@
 mod completion;
-mod dirpicker;
 mod git;
 mod parser;
 mod pathutil;
+mod picker;
 mod prompt;
 mod shell;
 mod term;
@@ -43,17 +43,17 @@ Options:
 
 Interactive keys:
   Tab             complete commands, paths, git subcommands and branches
-  Shift+Tab       previous candidate in the cd directory menu
-  Enter / Esc     accept / cancel the cd directory menu
+  Shift+Tab       previous candidate in the Tab completion menu
+  Enter / Esc     accept / cancel the Tab completion menu
   Up / Down       history
   Ctrl+C          cancel the current line / interrupt a child process
   Ctrl+D          exit an empty line
   Ctrl+L          clear screen
 
-cd directory menu (opened by Tab when cd has multiple directory candidates):
-  Tab             complete the next directory (white selected bar)
-  Shift+Tab       go back to the previous directory
-  Enter           accept the selected directory and run cd
+Tab completion menu (opened by Tab when there are multiple candidates):
+  Tab             complete the next candidate and move the white selected bar
+  Shift+Tab       go back to the previous candidate
+  Enter           accept the selected candidate and run the line
   Esc             back to the editor with the original input
 
 Builtins:
@@ -79,15 +79,16 @@ fn history_path() -> Option<PathBuf> {
     env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".fish-native").join("history"))
 }
 
-/// Tab handler: for a multi-candidate cd completion it hands control to the
-/// interactive directory picker instead of showing the plain candidate list.
-/// Every other Tab keeps the normal rustyline completion behavior.
+/// Tab handler: any completion with more than one candidate is handed to our
+/// interactive picker (white selected line, Tab next, Shift+Tab previous).
+/// Unique/zero-candidate completions keep rustyline's normal behavior.
 #[derive(Clone)]
-struct DirTabHandler {
-    pending: Arc<Mutex<Option<completion::DirPickRequest>>>,
+struct CompletionTabHandler {
+    helper: ShellHelper,
+    pending: Arc<Mutex<Option<completion::PickRequest>>>,
 }
 
-impl ConditionalEventHandler for DirTabHandler {
+impl ConditionalEventHandler for CompletionTabHandler {
     fn handle(
         &self,
         _evt: &Event,
@@ -95,7 +96,7 @@ impl ConditionalEventHandler for DirTabHandler {
         _positive: bool,
         ctx: &EventContext,
     ) -> Option<Cmd> {
-        if let Some(request) = completion::dir_pick_request(ctx.line(), ctx.pos()) {
+        if let Some(request) = self.helper.pick_request(ctx.line(), ctx.pos()) {
             if let Ok(mut slot) = self.pending.lock() {
                 *slot = Some(request);
                 return Some(Cmd::Interrupt);
@@ -258,12 +259,14 @@ fn run_interactive(color: bool) -> i32 {
             return 1;
         }
     };
-    editor.set_helper(Some(ShellHelper::new(color)));
+    let helper = ShellHelper::new(color);
+    editor.set_helper(Some(helper.clone()));
 
-    // Tab on a cd completion with multiple directories opens our own
-    // one-by-one picker (white selection bar, Tab next, Shift+Tab previous).
-    let pending_tab: Arc<Mutex<Option<completion::DirPickRequest>>> = Arc::new(Mutex::new(None));
-    let tab_handler = DirTabHandler {
+    // Tab on any completion with multiple candidates opens our own one-by-one
+    // picker (white selection bar, Tab next, Shift+Tab previous).
+    let pending_tab: Arc<Mutex<Option<completion::PickRequest>>> = Arc::new(Mutex::new(None));
+    let tab_handler = CompletionTabHandler {
+        helper,
         pending: pending_tab.clone(),
     };
     editor.bind_sequence(
@@ -323,8 +326,8 @@ fn run_interactive(color: bool) -> i32 {
             Err(ReadlineError::Interrupted) => {
                 let request = pending_tab.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(request) = request {
-                    match dirpicker::run(request, &prompt, color) {
-                        dirpicker::PickerOutcome::Execute(line) => {
+                    match picker::run(request, &prompt, color) {
+                        picker::PickerOutcome::Execute(line) => {
                             if line.trim().is_empty() {
                                 continue;
                             }
@@ -340,10 +343,10 @@ fn run_interactive(color: bool) -> i32 {
                                 return code;
                             }
                         }
-                        dirpicker::PickerOutcome::Edit(line) => {
+                        picker::PickerOutcome::Edit(line) => {
                             pending_initial = Some(line);
                         }
-                        dirpicker::PickerOutcome::Cancelled => {
+                        picker::PickerOutcome::Cancelled => {
                             shell.last_status = 130;
                         }
                     }

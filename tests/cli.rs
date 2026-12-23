@@ -156,3 +156,25 @@ fn script_file_execution() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "hello world");
 }
+
+#[test]
+fn path_pathext_cmd_resolution() {
+    let t = Tmp::new("pathext");
+    fs::write(
+        t.0.join("ftest-hello.cmd"),
+        "@echo off\r\necho CMD-RESOLVED %1\r\n",
+    )
+    .unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![t.0.clone()];
+    paths.extend(std::env::split_paths(&old_path));
+    let path = std::env::join_paths(paths).unwrap();
+    let out = Command::new(bin())
+        .args(["-c", "ftest-hello world"])
+        .env("PATH", path)
+        .current_dir(&t.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "CMD-RESOLVED world");
+}

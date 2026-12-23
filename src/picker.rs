@@ -1,6 +1,6 @@
-//! Interactive directory picker used by cd Tab completion.
+//! Interactive completion picker (white selected bar, Tab next, Shift+Tab prev).
 
-use crate::completion::{self, DirPickRequest};
+use crate::completion::{self, PickRequest};
 use crate::prompt::FishPrompt;
 use crate::term::{self, PickerKey};
 use rustyline::Prompt;
@@ -16,12 +16,12 @@ pub enum PickerOutcome {
     Cancelled,
 }
 
-/// Show a one-by-one directory menu:
-/// - Tab completes the next directory and moves the white selection there;
-/// - Shift+Tab goes back to the previous directory;
-/// - Enter accepts the current completed directory and executes the line;
+/// Show a one-by-one completion menu:
+/// - Tab completes the next candidate and moves the white selection there;
+/// - Shift+Tab goes back to the previous candidate;
+/// - Enter accepts the current completed line and executes it;
 /// - Esc closes the menu and restores the original input.
-pub fn run(request: DirPickRequest, prompt: &FishPrompt, color: bool) -> PickerOutcome {
+pub fn run(request: PickRequest, prompt: &FishPrompt, color: bool) -> PickerOutcome {
     if request.candidates.is_empty() {
         return PickerOutcome::Edit(request.line);
     }
@@ -90,10 +90,11 @@ pub fn run(request: DirPickRequest, prompt: &FishPrompt, color: bool) -> PickerO
     }
 }
 
-fn candidate_line(request: &DirPickRequest, index: usize) -> String {
+fn candidate_line(request: &PickRequest, index: usize) -> String {
     let mut line = String::new();
     line.push_str(&request.line[..request.start]);
     line.push_str(&request.candidates[index].replacement);
+    line.push_str(&request.line[request.pos..]);
     line
 }
 
@@ -121,7 +122,7 @@ fn clear(drawn_rows: &mut usize) {
 fn draw(
     drawn_rows: &mut usize,
     prompt: &FishPrompt,
-    request: &DirPickRequest,
+    request: &PickRequest,
     current: &str,
     selected: usize,
     rows: usize,
@@ -179,7 +180,7 @@ fn draw(
         format!("{}/{}", selected + 1, total)
     };
     let footer =
-        format!("  dir {shown_range}   Tab 下一个   Shift+Tab 上一个   Enter 确认   Esc 取消");
+        format!("  候选 {shown_range}   Tab 下一个   Shift+Tab 上一个   Enter 确认   Esc 取消");
     let footer = truncate_to_width(&footer, cols.saturating_sub(1).max(8));
     if color {
         out.push_str("\x1b[2m");

@@ -495,7 +495,7 @@ impl Shell {
     }
 
     fn run_external_single(&self, cmd: &SimpleCommand) -> i32 {
-        let mut command = Command::new(&cmd.args[0]);
+        let mut command = Command::new(program_for_command(&cmd.args[0]));
         command.args(&cmd.args[1..]);
 
         if let Some(p) = &cmd.stdin {
@@ -648,7 +648,7 @@ impl Shell {
         is_last: bool,
         mut prev: Option<Vec<u8>>,
     ) -> (Option<Vec<u8>>, i32) {
-        let mut command = Command::new(&cmd.args[0]);
+        let mut command = Command::new(program_for_command(&cmd.args[0]));
         command.args(&cmd.args[1..]);
 
         let mut stdin_to_write: Option<Vec<u8>> = None;
@@ -1353,6 +1353,12 @@ fn report_spawn_error(program: &str, err: &io::Error) {
     } else {
         eprintln!("fish-native: failed to start {program}: {err}");
     }
+}
+
+/// Resolve PATH/PATHEXT the way cmd does, so bare names such as npm (npm.cmd)
+/// also work, not only names ending in .exe.
+fn program_for_command(arg: &str) -> PathBuf {
+    find_executable(arg).unwrap_or_else(|| PathBuf::from(arg))
 }
 
 fn is_drive_root_token(token: &str) -> bool {

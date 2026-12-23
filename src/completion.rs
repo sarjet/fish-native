@@ -16,10 +16,11 @@ use rustyline::hint::{Hinter, HistoryHinter};
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Helper};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 struct Cand {
@@ -373,12 +374,12 @@ fn complete_env_names(value: &str, _quote: Option<char>, strip_dollar: bool) -> 
 
 fn build_command_names(path_env: &str, cwd: &Path) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
     let mut add = |name: String| {
         if name.is_empty() {
             return;
         }
-        let low = name.to_ascii_lowercase();
-        if !seen.iter().any(|x| x.eq_ignore_ascii_case(&low)) {
+        if seen_lower.insert(name.to_ascii_lowercase()) {
             seen.push(name);
         }
     };
@@ -386,32 +387,51 @@ fn build_command_names(path_env: &str, cwd: &Path) -> Vec<String> {
         add((*b).to_owned());
     }
     let exts = executable_extensions();
-    let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     for part in path_env.split(';') {
         let part = part.trim().trim_matches('"');
-        if !part.is_empty() {
-            dirs.push(PathBuf::from(part));
+        if part.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(part);
+        // PATH often contains the same directory twice (System32, Git, ...);
+        // only scan each directory once.
+        if seen_dirs.insert(p.to_string_lossy().to_ascii_lowercase()) {
+            dirs.push(p);
         }
     }
+    if let Some(cwd_key) = dirs.iter().position(|p| {
+        p.to_string_lossy()
+            .eq_ignore_ascii_case(&cwd.to_string_lossy())
+    }) {
+        dirs.remove(cwd_key);
+    }
+    dirs.insert(0, cwd.to_path_buf());
     for d in dirs {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            let is_file = fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
-            if !is_file {
-                continue;
-            }
             let lower = name.to_ascii_lowercase();
-            if let Some(dot) = lower.rfind('.') {
+            // Filter by filename/extension BEFORE asking for the file type:
+            // most entries in system directories are .dll/.dat/.mui etc.
+            let command_name = if let Some(dot) = lower.rfind('.') {
                 let ext = &lower[dot + 1..];
                 if exts.iter().any(|x| x == ext) {
-                    add(name[..dot].to_owned());
-                    continue;
+                    Some(name[..dot].to_owned())
+                } else {
+                    None
                 }
-            }
-            if !lower.contains('.') {
-                add(name);
+            } else if lower.contains('.') {
+                None
+            } else {
+                Some(name)
+            };
+            let Some(command_name) = command_name else {
+                continue;
+            };
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                add(command_name);
             }
         }
     }
@@ -888,17 +908,18 @@ fn git_complete(a: &PrefixAnalysis, cwd: &Path) -> Vec<Cand> {
     complete_paths(prefix, a.quote, PathMode::Any)
 }
 
-/// Highlighter state plus a small cache of command names discovered on PATH.
+/// Highlighter state plus a small shared cache of command names discovered on PATH.
+#[derive(Clone)]
 pub struct ShellHelper {
     pub color: bool,
-    cmd_cache: RefCell<Option<(String, Vec<String>)>>,
+    cmd_cache: Arc<Mutex<Option<(String, Vec<String>)>>>,
 }
 
 impl ShellHelper {
     pub fn new(color: bool) -> Self {
         Self {
             color,
-            cmd_cache: RefCell::new(None),
+            cmd_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -906,8 +927,7 @@ impl ShellHelper {
         let path_env = env::var("PATH").unwrap_or_default();
         let cwd = current_dir_clean();
         let key = format!("{}|{}", path_env, sanitize_cwd(&cwd));
-        {
-            let cache = self.cmd_cache.borrow();
+        if let Ok(cache) = self.cmd_cache.lock() {
             if let Some((k, v)) = cache.as_ref() {
                 if *k == key {
                     return v.clone();
@@ -915,88 +935,13 @@ impl ShellHelper {
             }
         }
         let list = build_command_names(&path_env, &cwd);
-        *self.cmd_cache.borrow_mut() = Some((key, list.clone()));
+        if let Ok(mut cache) = self.cmd_cache.lock() {
+            *cache = Some((key, list.clone()));
+        }
         list
     }
-}
 
-/// One candidate shown by the interactive cd directory picker.
-#[derive(Debug, Clone)]
-pub struct DirPickCandidate {
-    pub replacement: String,
-    pub display: String,
-}
-
-/// State needed by the interactive directory picker.
-#[derive(Debug, Clone)]
-pub struct DirPickRequest {
-    pub line: String,
-    pub start: usize,
-    pub candidates: Vec<DirPickCandidate>,
-}
-
-/// Return a picker request when Tab was pressed on a cd directory completion
-/// with more than one candidate and the cursor is at the end of the line.
-pub fn dir_pick_request(line: &str, pos: usize) -> Option<DirPickRequest> {
-    if pos != line.len() {
-        return None;
-    }
-    let a = analyze_prefix(line, pos);
-    if a.redirect_target || a.words.is_empty() {
-        return None;
-    }
-    if normalize_command_word(&a.words[0]) != "cd" {
-        return None;
-    }
-    let cands = complete_paths(&a.value, a.quote, PathMode::Dirs);
-    if cands.len() <= 1 {
-        return None;
-    }
-    let mut candidates: Vec<DirPickCandidate> = cands
-        .into_iter()
-        .map(|c| DirPickCandidate {
-            replacement: c.replacement,
-            display: c.display,
-        })
-        .collect();
-    candidates.sort_by(|a, b| {
-        a.display
-            .to_ascii_lowercase()
-            .cmp(&b.display.to_ascii_lowercase())
-            .then_with(|| a.display.cmp(&b.display))
-    });
-    Some(DirPickRequest {
-        line: line.to_owned(),
-        start: a.start,
-        candidates,
-    })
-}
-
-fn finish(cands: Vec<Cand>) -> Vec<Pair> {
-    let unique = cands.len() == 1;
-    cands
-        .into_iter()
-        .map(|mut c| {
-            if unique && c.append_space_on_unique {
-                c.replacement.push(' ');
-            }
-            Pair {
-                display: c.display,
-                replacement: c.replacement,
-            }
-        })
-        .collect()
-}
-
-impl Completer for ShellHelper {
-    type Candidate = Pair;
-
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        _ctx: &Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+    fn completion_candidates(&self, line: &str, pos: usize) -> (usize, Vec<Cand>) {
         let a = analyze_prefix(line, pos);
         let cwd = current_dir_clean();
         let cands: Vec<Cand> = if a.redirect_target {
@@ -1033,7 +978,85 @@ impl Completer for ShellHelper {
                 complete_paths(&a.value, a.quote, PathMode::Any)
             }
         };
-        Ok((a.start, finish(cands)))
+        (a.start, cands)
+    }
+
+    /// Turn a multi-candidate completion into an interactive picker request.
+    /// The selected candidate is used as the full replacement token.
+    pub fn pick_request(&self, line: &str, pos: usize) -> Option<PickRequest> {
+        let (start, cands) = self.completion_candidates(line, pos);
+        if cands.len() <= 1 {
+            return None;
+        }
+        // At end of line, candidates that normally get a trailing space on a
+        // unique completion also get one in the picker (commands, branches,
+        // files, options, ...). Directories keep their trailing directory slash.
+        let at_end = pos == line.len();
+        let candidates = cands
+            .into_iter()
+            .map(|c| {
+                let mut replacement = c.replacement;
+                if at_end && c.append_space_on_unique && !replacement.ends_with(' ') {
+                    replacement.push(' ');
+                }
+                PickCandidate {
+                    replacement,
+                    display: c.display,
+                }
+            })
+            .collect();
+        Some(PickRequest {
+            line: line.to_owned(),
+            start,
+            pos,
+            candidates,
+        })
+    }
+}
+
+/// One candidate shown by the interactive completion picker.
+#[derive(Debug, Clone)]
+pub struct PickCandidate {
+    pub replacement: String,
+    pub display: String,
+}
+
+/// State needed by the interactive completion picker.
+#[derive(Debug, Clone)]
+pub struct PickRequest {
+    pub line: String,
+    pub start: usize,
+    pub pos: usize,
+    pub candidates: Vec<PickCandidate>,
+}
+
+fn finish(cands: Vec<Cand>) -> Vec<Pair> {
+    let unique = cands.len() == 1;
+    cands
+        .into_iter()
+        .map(|mut c| {
+            if unique && c.append_space_on_unique {
+                c.replacement.push(' ');
+            }
+            Pair {
+                display: c.display,
+                replacement: c.replacement,
+            }
+        })
+        .collect()
+}
+
+impl Completer for ShellHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let (start, cands) = self.completion_candidates(line, pos);
+        Ok((start, finish(cands)))
     }
 }
 
@@ -1281,27 +1304,69 @@ mod tests {
     }
 
     #[test]
-    fn dir_pick_request_collects_sorted_dirs() {
+    fn pick_request_general_completion() {
         let base =
-            std::env::temp_dir().join(format!("fish-native-dirpick-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("fish-native-picker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         for name in ["gamma", "beta", "alpha"] {
             std::fs::create_dir_all(base.join(name)).unwrap();
         }
+        let helper = ShellHelper::new(false);
+
+        // cd: only directories, sorted, and no trailing space (keep the backslash).
         let line = format!("cd {}\\", base.display());
-        let req = dir_pick_request(&line, line.len()).expect("picker request");
+        let req = helper
+            .pick_request(&line, line.len())
+            .expect("cd picker request");
         let names: Vec<&str> = req.candidates.iter().map(|c| c.display.as_str()).collect();
         assert_eq!(names.len(), 3);
         assert!(names[0].ends_with("alpha\\"));
         assert!(names[1].ends_with("beta\\"));
         assert!(names[2].ends_with("gamma\\"));
         assert_eq!(req.start, 3);
+        assert_eq!(req.pos, line.len());
         assert!(req.candidates[0].replacement.ends_with("alpha\\"));
 
         let single = format!("cd {}\\al", base.display());
-        assert!(dir_pick_request(&single, single.len()).is_none());
-        let non_cd = format!("git add {}\\", base.display());
-        assert!(dir_pick_request(&non_cd, non_cd.len()).is_none());
+        assert!(helper.pick_request(&single, single.len()).is_none());
+
+        // General (non-cd) completion also gets the picker: files get the
+        // trailing space that a unique completion would add.
+        std::fs::write(base.join("note.txt"), "note").unwrap();
+        std::fs::write(base.join("novel.txt"), "novel").unwrap();
+        let file_line = format!("cat {}\\no", base.display());
+        let file_req = helper
+            .pick_request(&file_line, file_line.len())
+            .expect("file completion picker request");
+        assert_eq!(file_req.start, 4);
+        assert_eq!(file_req.candidates.len(), 2);
+        assert!(file_req.candidates[0].display.ends_with("note.txt"));
+        assert!(file_req.candidates[1].display.ends_with("novel.txt"));
+        assert!(file_req.candidates[0].replacement.ends_with("note.txt "));
+        assert!(file_req.candidates[1].replacement.ends_with("novel.txt "));
+        let file_single = format!("cat {}\\novel", base.display());
+        assert!(
+            helper
+                .pick_request(&file_single, file_single.len())
+                .is_none()
+        );
+
+        // A replacement in the middle of a line keeps the suffix.
+        let mid_line = format!("cat {}\\no | findstr x", base.display());
+        let mid_pos = "cat ".len() + base.display().to_string().len() + "\\no".len();
+        let mid_req = helper
+            .pick_request(&mid_line, mid_pos)
+            .expect("mid-line request");
+        assert_eq!(mid_req.pos, mid_pos);
+        // Mid-line completion does not add a trailing space before the suffix.
+        assert!(mid_req.candidates[0].replacement.ends_with("note.txt"));
+        assert!(!mid_req.candidates[0].replacement.ends_with(' '));
+        assert!(mid_req.candidates[1].replacement.ends_with("novel.txt"));
+
+        // git path completion is not cd-only either.
+        let add_line = format!("git add {}\\", base.display());
+        assert!(helper.pick_request(&add_line, add_line.len()).is_some());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
