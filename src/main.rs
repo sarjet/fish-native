@@ -53,8 +53,11 @@ Interactive keys:
 Tab completion menu (opened by Tab when there are multiple candidates):
   Tab             complete the next candidate and move the white selected bar
   Shift+Tab       go back to the previous candidate
+  type letters    keep typing at the remembered position; filter and refresh the list
+  Backspace       delete the last typed filter character
+  Space           accept the current candidate and return to normal editing
   Enter           accept the selected candidate and run the line
-  Esc             back to the editor with the original input
+  Esc             back to editing, keeping typed letters at the remembered cursor
 
 Builtins:
   cd pwd echo set export unset exit clear cls help ls dir ll cat type which mkdir true false
@@ -266,7 +269,7 @@ fn run_interactive(color: bool) -> i32 {
     // picker (white selection bar, Tab next, Shift+Tab previous).
     let pending_tab: Arc<Mutex<Option<completion::PickRequest>>> = Arc::new(Mutex::new(None));
     let tab_handler = CompletionTabHandler {
-        helper,
+        helper: helper.clone(),
         pending: pending_tab.clone(),
     };
     editor.bind_sequence(
@@ -297,12 +300,18 @@ fn run_interactive(color: bool) -> i32 {
         );
     }
 
-    let mut pending_initial: Option<String> = None;
+    let mut pending_initial: Option<(String, usize)> = None;
     loop {
         let cwd = pathutil::current_dir_clean();
         let prompt = prompt::build_prompt(&cwd, shell.last_status, color);
-        let read_result = if let Some(initial) = pending_initial.take() {
-            editor.readline_with_initial(&prompt, (initial.as_str(), ""))
+        let read_result = if let Some((initial, pos)) = pending_initial.take() {
+            let pos = if pos <= initial.len() && initial.is_char_boundary(pos) {
+                pos
+            } else {
+                initial.len()
+            };
+            let (left, right) = initial.split_at(pos);
+            editor.readline_with_initial(&prompt, (left, right))
         } else {
             editor.readline(&prompt)
         };
@@ -326,7 +335,7 @@ fn run_interactive(color: bool) -> i32 {
             Err(ReadlineError::Interrupted) => {
                 let request = pending_tab.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(request) = request {
-                    match picker::run(request, &prompt, color) {
+                    match picker::run(request, &prompt, color, &helper) {
                         picker::PickerOutcome::Execute(line) => {
                             if line.trim().is_empty() {
                                 continue;
@@ -343,8 +352,8 @@ fn run_interactive(color: bool) -> i32 {
                                 return code;
                             }
                         }
-                        picker::PickerOutcome::Edit(line) => {
-                            pending_initial = Some(line);
+                        picker::PickerOutcome::Edit { line, pos } => {
+                            pending_initial = Some((line, pos));
                         }
                         picker::PickerOutcome::Cancelled => {
                             shell.last_status = 130;

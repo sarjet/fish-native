@@ -1,6 +1,7 @@
-//! Interactive completion picker (white selected bar, Tab next, Shift+Tab prev).
+//! Interactive completion picker: white selected bar, Tab next/Shift+Tab prev,
+//! and incremental filtering while the user keeps typing.
 
-use crate::completion::{self, PickRequest};
+use crate::completion::{self, PickRequest, ShellHelper};
 use crate::prompt::FishPrompt;
 use crate::term::{self, PickerKey};
 use rustyline::Prompt;
@@ -10,28 +11,50 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub enum PickerOutcome {
     /// The user pressed Enter: execute the completed line.
     Execute(String),
-    /// The user pressed Esc: go back to the line editor with this line.
-    Edit(String),
+    /// The user pressed Esc or space: go back to the line editor with this line
+    /// and put the cursor at pos (the remembered Tab position plus typed text).
+    Edit { line: String, pos: usize },
     /// The user pressed Ctrl+C: discard the picker and stay at the prompt.
     Cancelled,
 }
 
-/// Show a one-by-one completion menu:
+/// Show an incremental completion menu:
 /// - Tab completes the next candidate and moves the white selection there;
 /// - Shift+Tab goes back to the previous candidate;
+/// - Typing letters edits the remembered part of the line and refreshes the
+///   candidate list (it does not append to the completed candidate);
+/// - Backspace removes the last typed filter character;
+/// - Space accepts the current candidate and returns to normal editing;
 /// - Enter accepts the current completed line and executes it;
-/// - Esc closes the menu and restores the original input.
-pub fn run(request: PickRequest, prompt: &FishPrompt, color: bool) -> PickerOutcome {
+/// - Esc returns to normal editing, keeping typed letters and the cursor
+///   position remembered from before Tab.
+pub fn run(
+    mut request: PickRequest,
+    prompt: &FishPrompt,
+    color: bool,
+    helper: &ShellHelper,
+) -> PickerOutcome {
     if request.candidates.is_empty() {
-        return PickerOutcome::Edit(request.line);
+        return PickerOutcome::Edit {
+            line: request.line,
+            pos: request.pos,
+        };
     }
     let mut input = match term::PickerConsole::new() {
         Some(input) => input,
-        None => return PickerOutcome::Edit(request.line),
+        None => {
+            return PickerOutcome::Edit {
+                line: request.line,
+                pos: request.pos,
+            };
+        }
     };
-    let n = request.candidates.len();
+    // Position where the original completion started (before Tab). Typed
+    // filter letters are inserted at request.pos, which starts here; Backspace
+    // may only remove those newly typed characters.
+    let typed_floor = request.pos;
     let mut selected = 0usize;
-    let mut current = candidate_line(&request, selected);
+    let mut current = display_line(&request, selected);
     let mut drawn_rows = 0usize;
 
     // rustyline prints a newline before returning Interrupted; remove the
@@ -58,25 +81,35 @@ pub fn run(request: PickRequest, prompt: &FishPrompt, color: bool) -> PickerOutc
         );
         match input.read_key() {
             PickerKey::Tab => {
-                selected = (selected + 1) % n;
-                current = candidate_line(&request, selected);
+                if !request.candidates.is_empty() {
+                    selected = (selected + 1) % request.candidates.len();
+                    current = candidate_line(&request, selected);
+                }
             }
             PickerKey::BackTab => {
-                selected = (selected + n - 1) % n;
-                current = candidate_line(&request, selected);
+                if !request.candidates.is_empty() {
+                    selected = (selected + request.candidates.len() - 1) % request.candidates.len();
+                    current = candidate_line(&request, selected);
+                }
             }
             PickerKey::Enter => {
+                let line = current.clone();
                 clear(&mut drawn_rows);
                 let mut out = String::new();
                 out.push_str(prompt.styled());
-                out.push_str(&completion::highlight_line(&current, color));
+                out.push_str(&completion::highlight_line(&line, color));
                 out.push('\n');
                 write_out(&out);
-                return PickerOutcome::Execute(current);
+                return PickerOutcome::Execute(line);
             }
             PickerKey::Escape => {
                 clear(&mut drawn_rows);
-                return PickerOutcome::Edit(request.line.clone());
+                // Keep the query line, including letters typed since Tab, and
+                // the cursor position remembered from the start of completion.
+                return PickerOutcome::Edit {
+                    line: request.line.clone(),
+                    pos: request.pos,
+                };
             }
             PickerKey::Interrupt => {
                 clear(&mut drawn_rows);
@@ -85,8 +118,60 @@ pub fn run(request: PickRequest, prompt: &FishPrompt, color: bool) -> PickerOutc
             PickerKey::Resize => {
                 clear(&mut drawn_rows);
             }
+            PickerKey::Char(' ') => {
+                // Accepting with space leaves the menu for normal editing so
+                // the user can keep typing arguments after the completion.
+                let mut line = current.clone();
+                let mut pos;
+                if request.candidates.is_empty() {
+                    line.insert(request.pos, ' ');
+                    pos = request.pos + 1;
+                } else {
+                    pos = request.start + request.candidates[selected].replacement.len();
+                    if request.pos == request.line.len() && !line.ends_with(' ') {
+                        line.push(' ');
+                        pos = line.len();
+                    }
+                }
+                clear(&mut drawn_rows);
+                return PickerOutcome::Edit { line, pos };
+            }
+            PickerKey::Char('\x08') => {
+                if request.pos > typed_floor {
+                    if let Some(ch) = request.line[..request.pos].chars().next_back() {
+                        let idx = request.pos - ch.len_utf8();
+                        request.line.remove(idx);
+                        request.pos = idx;
+                        current = refilter(helper, &mut request, &mut selected);
+                    }
+                }
+            }
+            PickerKey::Char(c) if !c.is_control() => {
+                request.line.insert(request.pos, c);
+                request.pos += c.len_utf8();
+                current = refilter(helper, &mut request, &mut selected);
+            }
             _ => {}
         }
+    }
+}
+
+/// Recompute candidates for request.line[..request.pos] and reset the
+/// selection to the first (or no) match. The cursor position remembered in
+/// request.pos is untouched.
+fn refilter(helper: &ShellHelper, request: &mut PickRequest, selected: &mut usize) -> String {
+    let (start, candidates) = helper.pick_candidates(&request.line, request.pos);
+    request.start = start;
+    request.candidates = candidates;
+    *selected = 0;
+    display_line(request, 0)
+}
+
+fn display_line(request: &PickRequest, index: usize) -> String {
+    if request.candidates.is_empty() {
+        request.line.clone()
+    } else {
+        candidate_line(request, index)
     }
 }
 
@@ -164,7 +249,7 @@ fn draw(
         let pad = " ".repeat(max_item_width.saturating_sub(width));
         let cell = format!(" {shown}{pad} ");
         if idx == selected {
-            // Black text on a white background for the selected directory.
+            // Black text on a white background for the selected candidate.
             out.push_str("\x1b[30;47m");
             out.push_str(&cell);
             out.push_str("\x1b[0m");
@@ -174,13 +259,18 @@ fn draw(
         out.push('\n');
     }
 
-    let shown_range = if total > visible {
-        format!("{}-{} of {}", start + 1, end, total)
+    let footer = if total == 0 {
+        "  无匹配   输入字母筛选 / Backspace 删除   Esc 返回编辑".to_owned()
     } else {
-        format!("{}/{}", selected + 1, total)
+        let shown_range = if total > visible {
+            format!("{}-{} of {}", start + 1, end, total)
+        } else {
+            format!("{}/{}", selected + 1, total)
+        };
+        format!(
+            "  候选 {shown_range}   Tab 下一个   Shift+Tab 上一个   字母筛选   Enter 确认   Esc 取消"
+        )
     };
-    let footer =
-        format!("  候选 {shown_range}   Tab 下一个   Shift+Tab 上一个   Enter 确认   Esc 取消");
     let footer = truncate_to_width(&footer, cols.saturating_sub(1).max(8));
     if color {
         out.push_str("\x1b[2m");

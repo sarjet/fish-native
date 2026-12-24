@@ -981,16 +981,15 @@ impl ShellHelper {
         (a.start, cands)
     }
 
-    /// Turn a multi-candidate completion into an interactive picker request.
-    /// The selected candidate is used as the full replacement token.
-    pub fn pick_request(&self, line: &str, pos: usize) -> Option<PickRequest> {
+    /// Candidate list for an interactive completion query. Unlike pick_request
+    /// this also returns a zero/one-item list, which is needed while the user
+    /// keeps typing letters inside the picker to narrow the list.
+    ///
+    /// At end of line, candidates that normally get a trailing space on a unique
+    /// completion also get one here (commands, branches, files, options, ...).
+    /// Directories keep their trailing directory slash.
+    pub fn pick_candidates(&self, line: &str, pos: usize) -> (usize, Vec<PickCandidate>) {
         let (start, cands) = self.completion_candidates(line, pos);
-        if cands.len() <= 1 {
-            return None;
-        }
-        // At end of line, candidates that normally get a trailing space on a
-        // unique completion also get one in the picker (commands, branches,
-        // files, options, ...). Directories keep their trailing directory slash.
         let at_end = pos == line.len();
         let candidates = cands
             .into_iter()
@@ -1005,6 +1004,16 @@ impl ShellHelper {
                 }
             })
             .collect();
+        (start, candidates)
+    }
+
+    /// Turn a multi-candidate completion into an interactive picker request.
+    /// The selected candidate is used as the full replacement token.
+    pub fn pick_request(&self, line: &str, pos: usize) -> Option<PickRequest> {
+        let (start, candidates) = self.pick_candidates(line, pos);
+        if candidates.len() <= 1 {
+            return None;
+        }
         Some(PickRequest {
             line: line.to_owned(),
             start,
