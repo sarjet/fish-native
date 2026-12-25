@@ -11,6 +11,8 @@ pub const USER_STYLE: &str = "\x1b[1;32m"; // bright green
 pub const HOST_STYLE: &str = "\x1b[1;36m"; // bright cyan
 pub const PATH_STYLE: &str = "\x1b[1;34m"; // bright blue
 pub const BRANCH_STYLE: &str = "\x1b[1;32m"; // bright green
+/// Muted gray for inline completion/autosuggestion hints.
+pub const HINT_STYLE: &str = "\x1b[90m";
 pub const OP_STYLE: &str = "\x1b[1;33m"; // yellow
 pub const ERROR_STYLE: &str = "\x1b[1;31m"; // bright red
 pub const PROMPT_STYLE: &str = "\x1b[1;32m";

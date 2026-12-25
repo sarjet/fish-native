@@ -6,8 +6,8 @@ use crate::pathutil::{
     quote_for_line, split_path_part,
 };
 use crate::prompt::{
-    BUILTIN_STYLE, COMMAND_STYLE, DIR_STYLE, EXE_STYLE, OPERATOR_STYLE, OPTION_STYLE, QUOTE_STYLE,
-    RESET,
+    BUILTIN_STYLE, COMMAND_STYLE, DIR_STYLE, EXE_STYLE, HINT_STYLE, OPERATOR_STYLE, OPTION_STYLE,
+    QUOTE_STYLE, RESET,
 };
 use crate::shell::{BUILTINS, is_builtin};
 use rustyline::completion::{Completer, Pair};
@@ -1217,6 +1217,14 @@ impl Highlighter for ShellHelper {
     ) -> bool {
         self.color && !line.is_empty()
     }
+
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        if self.color && !hint.is_empty() {
+            Cow::Owned(format!("{HINT_STYLE}{hint}{RESET}"))
+        } else {
+            Cow::Borrowed(hint)
+        }
+    }
 }
 
 impl Hinter for ShellHelper {
@@ -1377,5 +1385,15 @@ mod tests {
         assert!(helper.pick_request(&add_line, add_line.len()).is_some());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn history_hint_is_gray_when_color_is_on() {
+        let color = ShellHelper::new(true);
+        let out = <ShellHelper as Highlighter>::highlight_hint(&color, "ello");
+        assert_eq!(out.as_ref(), "\x1b[90mello\x1b[0m");
+        let plain = ShellHelper::new(false);
+        let out = <ShellHelper as Highlighter>::highlight_hint(&plain, "ello");
+        assert_eq!(out.as_ref(), "ello");
     }
 }

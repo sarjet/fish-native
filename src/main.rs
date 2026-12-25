@@ -44,21 +44,21 @@ Options:
 Interactive keys:
   Tab             complete; a multi-candidate completion opens the fish pager
   Shift+Tab       previous candidate in the pager
-  Right / Ctrl+F  accept a gray autosuggestion at the end of the line
+  Right / Ctrl+F  accept the gray autosuggestion at the end of the line
   Up / Down       history (outside the pager)
   Ctrl+C          cancel the current line / interrupt a child process
   Ctrl+D          exit an empty line
   Ctrl+L          clear screen
 
 Completion pager (several candidates per row, fish-style):
-  Tab / Right     next candidate
-  Shift+Tab / Left  previous candidate
-  Up / Down       previous / next row
+  arrows          choose a candidate (Right/Left previous/next, Up/Down by row)
   PgUp / PgDn     jump a page
+  Tab             complete the selected candidate and return to normal editing
+  Shift+Tab       previous candidate
   type letters    keep typing at the remembered position; filter and refresh the list
   Backspace       delete the last typed filter character
   Space           accept the current candidate and return to normal editing
-  Enter           accept the selected candidate and run the line
+  Enter           execute the selected candidate
   Esc             back to editing, keeping typed letters at the remembered cursor
 
 Builtins:

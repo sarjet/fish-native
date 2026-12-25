@@ -2,7 +2,7 @@
 //! and incremental filtering while the user keeps typing.
 
 use crate::completion::{self, PickRequest, ShellHelper};
-use crate::prompt::FishPrompt;
+use crate::prompt::{FishPrompt, HINT_STYLE, RESET};
 use crate::term::{self, PickerKey};
 use rustyline::Prompt;
 use std::io::{self, Write};
@@ -88,10 +88,19 @@ pub fn run(
         let count = request.candidates.len();
         match input.read_key() {
             PickerKey::Tab => {
-                if !request.candidates.is_empty() {
-                    selected = (selected + 1) % request.candidates.len();
-                    current = candidate_line(&request, selected);
+                // Tab accepts the candidate chosen with the arrow keys: it fills the
+                // line for normal editing and closes the pager (it no longer moves
+                // to the next candidate).
+                clear(&mut drawn_rows);
+                if count > 0 {
+                    let line = current.clone();
+                    let pos = request.start + request.candidates[selected].replacement.len();
+                    return PickerOutcome::Edit { line, pos };
                 }
+                return PickerOutcome::Edit {
+                    line: request.line.clone(),
+                    pos: request.pos,
+                };
             }
             PickerKey::BackTab => {
                 if !request.candidates.is_empty() {
@@ -240,6 +249,50 @@ fn candidate_line(request: &PickRequest, index: usize) -> String {
     line
 }
 
+/// The command line as shown while the pager is open. The typed part keeps the normal
+/// syntax highlight, while the newly completed part of the selected candidate is muted gray:
+/// it is only a preview until Tab accepts it. (Without color it is plain text, as usual.)
+fn preview_line(request: &PickRequest, current: &str, selected: usize, color: bool) -> String {
+    if !color || request.candidates.is_empty() {
+        return completion::highlight_line(current, color);
+    }
+    let replacement = &request.candidates[selected].replacement;
+    let typed_token = &request.line[request.start..request.pos];
+    let common = common_prefix_len(typed_token, replacement);
+    let (typed_part, hint_part) = replacement.split_at(common);
+    let mut out = String::new();
+    if common > 0 {
+        let typed_line = format!("{}{}", &request.line[..request.start], typed_part);
+        out.push_str(&completion::highlight_line(&typed_line, color));
+    } else {
+        out.push_str(&completion::highlight_line(
+            &request.line[..request.start],
+            color,
+        ));
+    }
+    if !hint_part.is_empty() {
+        out.push_str(HINT_STYLE);
+        out.push_str(hint_part);
+        out.push_str(RESET);
+    }
+    let suffix = &request.line[request.pos..];
+    if !suffix.is_empty() {
+        out.push_str(&completion::highlight_line(suffix, color));
+    }
+    out
+}
+
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    let mut bytes = 0usize;
+    for (x, y) in a.chars().zip(b.chars()) {
+        if x != y {
+            break;
+        }
+        bytes += x.len_utf8();
+    }
+    bytes
+}
+
 fn write_out(s: &str) {
     let mut out = io::stdout().lock();
     let _ = out.write_all(s.as_bytes());
@@ -289,7 +342,7 @@ fn draw(
 ) -> Grid {
     clear(drawn_rows);
     let prompt_raw = prompt.raw();
-    let line_highlight = completion::highlight_line(current, color);
+    let line_highlight = preview_line(request, current, selected, color);
     let total_width = UnicodeWidthStr::width(prompt_raw) + UnicodeWidthStr::width(current);
     let prompt_rows = total_width.div_ceil(cols.max(1)).max(1);
 
@@ -332,7 +385,9 @@ fn draw(
                 out.push_str(&cell);
                 out.push_str("\x1b[0m");
             } else {
+                out.push_str(HINT_STYLE);
                 out.push_str(&cell);
+                out.push_str(RESET);
             }
         }
         out.push('\n');
@@ -342,7 +397,7 @@ fn draw(
         "  无匹配   输入字母筛选 / Backspace 删除   Esc 返回编辑".to_owned()
     } else {
         format!(
-            "  候选 {}/{}   Tab/→:下个  Shift+Tab/←:上个  ↑↓:选择  字母:筛选  Enter:确认  Esc:取消",
+            "  候选 {}/{}   ←→↑↓:选择  Tab:完成  Shift+Tab:上个  字母:筛选  Enter:确认  Esc:取消",
             selected + 1,
             total
         )
@@ -424,6 +479,35 @@ mod tests {
             max_width, 76,
             "long candidates are truncated to the terminal width"
         );
+    }
+
+    #[test]
+    fn preview_grays_only_the_completed_part_and_keeps_typed_text_highlighted() {
+        let req = PickRequest {
+            line: "git c".to_string(),
+            start: 4,
+            pos: 5,
+            candidates: vec![PickCandidate {
+                replacement: "checkout ".to_string(),
+                display: "checkout".to_string(),
+            }],
+        };
+        let shown = preview_line(&req, "git checkout ", 0, true);
+        assert!(
+            shown.contains("\x1b[90mheckout \x1b[0m"),
+            "the newly completed part is gray: {shown:?}"
+        );
+        assert!(
+            shown.contains("c") && shown.contains("\x1b[1;36mgit\x1b[0m"),
+            "the typed part keeps syntax color: {shown:?}"
+        );
+        assert_eq!(
+            preview_line(&req, "git checkout ", 0, false),
+            "git checkout ",
+            "no color mode stays plain"
+        );
+        assert_eq!(common_prefix_len("fea", "feature/alpha "), 3);
+        assert_eq!(common_prefix_len("", "checkout "), 0);
     }
 
     #[test]
