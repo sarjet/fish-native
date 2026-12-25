@@ -91,7 +91,8 @@ exe 所在目录的 `setting.yaml`（如果 exe 旁没有这个文件，再找�
 - `autocomplete: 0`：关闭自动弹出；也可以写小数，如 `0.6`
 - **弹出不影响当前输入的显示**：已经输入的文字、光标位置都不变，不会预填第 1 个候选，也不会把命令行换成灰色预览
 - 弹出后：方向键只移动候选高亮；`Tab` 才把选中的候选填入命令行；继续输入、`Backspace`、`Delete` 直接编辑当前行并实时刷新候选；`Enter` 在 Tab 前按**原文**执行
-- 编辑后没有候选：pager 自动关闭，回到普通输入；按 `Esc` 关闭 pager 并保留输入，在下一次按键前不会自动再弹
+- 编辑后没有候选：pager 自动关闭，回到普通输入；**把字符全部删光（空行）时也直接关闭，空行不再弹出补全**
+- **正在匹配历史记录时不自动弹出**：如果当前输入有灰色历史 autosuggestion，或输入行与某条历史命令完全相同（包括 `↑`/`↓` 调出的历史），不使用 N 秒自动弹出补全；仍可以用 `→` / `Ctrl+F` 接受历史建议，或手动按 Tab
 - Tab 接受候选或 Esc 关闭后，也需要有新的按键才会重新开始计时（不会立刻又弹出）
 
 #### 补全 pager（多列、白底选中、输入行不变）
@@ -112,22 +113,31 @@ exe 所在目录的 `setting.yaml`（如果 exe 旁没有这个文件，再找�
 - 单个候选时：手动 Tab 走普通唯一补全；自动弹出仍可显示 1 个候选，按 Tab 接受
 - 候选沿用各补全类型的排序：路径/分支按名称、命令名按字母序等
 
+#### 候选筛选：按字符顺序匹配（模糊匹配）
+
+候选按**输入字符的出现顺序**匹配（不要求连续，大小写不敏感），不仅仅是前缀：
+
+- `git checkout orm` 可以匹配 `origin/main`（o → r → m）
+- `git c` 的前缀匹配（checkout、cherry-pick、clean、clone、commit、config）排在最前，之后才是 archive、describe、fetch、switch 等包含 c 的顺序匹配
+- 同样适用于 git 子命令/选项/标签、命令名、路径文件名、环境变量名等所有补全
+
 例：
 
-    git c                    # 停 2 秒 -> 自动弹出 6 个候选；命令行仍然是 git c
-    <→>                      # 方向键选中 cherry-pick；命令行仍然是 git c
+    git c                    # 停 2 秒 -> 自动弹出多个候选（checkout 等前缀匹配在最前）；命令行仍然是 git c
+    <→>                      # 方向键选中 cherry-pick（或具体候选）；命令行仍然是 git c
     <Tab>                    # 完成补全：行变成 git cherry-pick（正常颜色），pager 关闭
     <Enter>                  # 执行
 
     git c<Tab>               # 不等待，直接手动打开 pager；行还是 git c
-    h                        # 实际输入行变为 git ch，候选刷新为 2 个
-    <Backspace>              # 删除 h -> 回到 git c，候选恢复 6 个
+    h                        # 实际输入行变为 git ch，候选按新输入刷新
+    <Backspace>              # 删除 h -> 回到 git c，候选刷新
+    <Backspace>...           # 一直删到空行 -> pager 自动关闭，之后也不会再弹补全
     <Delete>                 # 光标处有字符时删除那个字符
     <Esc>                    # 关闭 pager，保持当前输入
 
     git c --help             # 把光标移到 c 后面再按 Tab
     <Tab>h                   # 行变为 git ch --help，保留 --help 后缀，候选刷新
-    cat al<Tab>i             # 路径筛选：行变为 cat ali，只预览 alpine.txt 的候选
+    cat al<Tab>i             # 路径筛选：行变为 cat ali，只匹配 alpine.txt
     <Tab>                    # 接受 alpine.txt
 
 #### 支持的补全类型
@@ -209,7 +219,7 @@ exe 所在目录的 `setting.yaml`（如果 exe 旁没有这个文件，再找�
     cargo build --release
 
 输出：`target\release\fish-native.exe`（静态 CRT，单文件即可复制运行）
-`cargo test` 会运行 34 个单元测试 + 8 个 CLI 集成测试。
+`cargo test` 会运行 35 个单元测试 + 8 个 CLI 集成测试。
 
 项目结构：
 
@@ -230,6 +240,10 @@ exe 所在目录的 `setting.yaml`（如果 exe 旁没有这个文件，再找�
 - 无 MSYS 依赖：`dumpbin /dependents` 仅显示系统 DLL
 - 交互式 ConPTY 测试：提示符着色、分支显示、`git status` 彩色输出、`git log` pager、Tab 子命令/分支/路径补全、`git checkout` 后提示符分支切换、历史 ↑、Ctrl+C、管道、同行动态变量
 - 空闲自动弹出：实测 `autocomplete: 0.6` 约 0.63s 后弹出；无 setting.yaml 默认约 2.03s；`autocomplete: 0` 不弹出；exe 旁的 setting.yaml 优先于当前目录
+- 字符顺序筛选：`git checkout orm` 自动弹出 1 个 `origin/main`；`git c` 前缀匹配 checkout 等在前，顺序匹配项随后（实测 17 个候选）；`git ch`、`orm`、大小写、反向不匹配均有单元测试
+- 删空关闭：连按 Backspace 删光 `git c` 后 pager 关闭、提示符为空，空闲 0.8s 后也不弹出
+- 历史匹配不自动弹出：`git checkout feature/alpha` 执行后，`↑` 调出历史 0.8s 无 pager；输入 `git ch` 有灰色历史建议时 0.8s 无 pager；`→` 接受建议后仍是历史行也不弹；改成非历史输入后恢复正常自动弹出
+- 顺序匹配与历史抑制颜色/手动 Tab 等上一轮行为仍通过 PTY 验证
 - 多列 pager 与“输入不受影响”：自动弹出后命令行仍为 `git c`、光标在输入行末尾；方向键只移动白底选中项；继续输入 `h` 变为 `git ch` 并刷新候选；`Backspace`/`Delete` 删除实际字符；`Enter`（Tab 前）执行原文 `echo al` 输出 `al`；`Esc` 关闭后保持输入且空闲不会立刻再弹
 - pager 接受与手动 Tab：自动弹出 → `→` 选 zgeo01 → `Tab` 后行变为 `zgeo01` 并关闭，随后 `Enter` 执行得到 `RAN-ZGEO01`；手动 Tab 立即打开同样不改变输入行；单候选 Tab 直接补全；自动弹出 1 个候选时也能 Tab 接受；编辑到 0 个候选时自动关闭 pager
 - 多列/颜色：20 个候选分两行（第一行 14 个），选中项白底，未选中候选和历史 autosuggestion 为 `\x1b[90m` 灰色；提示符分支为绿色

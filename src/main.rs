@@ -16,6 +16,7 @@ use rustyline::{
     Modifiers, RepeatCount,
 };
 use shell::Shell;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -218,6 +219,7 @@ struct IdleTriggerHandler {
     helper: ShellHelper,
     pending: Arc<Mutex<Option<completion::PickRequest>>>,
     auto: AutoShared,
+    history: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ConditionalEventHandler for IdleTriggerHandler {
@@ -234,6 +236,19 @@ impl ConditionalEventHandler for IdleTriggerHandler {
             .map(|state| state.armed && state.fired)
             .unwrap_or(false);
         if !allowed {
+            return Some(Cmd::Noop);
+        }
+        // A gray history suggestion, or a line recalled/exactly matching a history
+        // entry, is already handled by history: do not auto-popup completion for it.
+        if ctx.has_hint() {
+            return Some(Cmd::Noop);
+        }
+        if self
+            .history
+            .lock()
+            .map(|entries| entries.contains(ctx.line()))
+            .unwrap_or(false)
+        {
             return Some(Cmd::Noop);
         }
         if let Some(request) = self.helper.auto_request(ctx.line(), ctx.pos()) {
@@ -426,6 +441,7 @@ fn run_interactive(color: bool) -> i32 {
 
     // Tab on any completion with multiple candidates opens the non-intrusive picker.
     let pending_tab: Arc<Mutex<Option<completion::PickRequest>>> = Arc::new(Mutex::new(None));
+    let history_entries: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let tab_handler = CompletionTabHandler {
         helper: helper.clone(),
         pending: pending_tab.clone(),
@@ -470,6 +486,7 @@ fn run_interactive(color: bool) -> i32 {
             helper: helper.clone(),
             pending: pending_tab.clone(),
             auto: auto_state.clone(),
+            history: history_entries.clone(),
         })),
     );
 
@@ -501,6 +518,10 @@ fn run_interactive(color: bool) -> i32 {
             state.armed = true;
             state.fired = true;
             state.last_activity = Instant::now();
+        }
+        // Refresh the exact history match set for idle auto-completion suppression.
+        if let Ok(mut entries) = history_entries.lock() {
+            *entries = editor.history().iter().cloned().collect();
         }
         let cwd = pathutil::current_dir_clean();
         let prompt = prompt::build_prompt(&cwd, shell.last_status, color);

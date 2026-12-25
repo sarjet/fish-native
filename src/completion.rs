@@ -274,6 +274,36 @@ enum PathMode {
     Executables,
 }
 
+/// Case-insensitive ordered-character (subsequence) match: every character of
+/// query appears in candidate in the same order. For example "orm" matches
+/// "origin/main". An empty query matches everything.
+fn fuzzy_matches(candidate: &str, query: &str) -> bool {
+    let mut wanted = query.chars().flat_map(char::to_lowercase).peekable();
+    if wanted.peek().is_none() {
+        return true;
+    }
+    for ch in candidate.chars().flat_map(char::to_lowercase) {
+        if Some(ch) == wanted.peek().copied() {
+            wanted.next();
+            if wanted.peek().is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the lowercase candidate starts with the lowercase query (those matches
+/// are shown before the other ordered-character matches).
+fn has_prefix(candidate: &str, query_lower: &str) -> bool {
+    candidate
+        .chars()
+        .take(query_lower.chars().count())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .starts_with(query_lower)
+}
+
 fn complete_paths(value: &str, quote: Option<char>, mode: PathMode) -> Vec<Cand> {
     let cwd = current_dir_clean();
     let (dir_part, name_prefix) = split_path_part(value);
@@ -292,14 +322,15 @@ fn complete_paths(value: &str, quote: Option<char>, mode: PathMode) -> Vec<Cand>
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
-    let prefix_lower = name_prefix.to_ascii_lowercase();
+    let prefix_lower = name_prefix.to_lowercase();
     let typed_dir = dir_part.replace('/', "\\");
-    let mut cands = Vec::new();
+    let mut cands: Vec<(bool, Cand)> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+        if !fuzzy_matches(&name, &prefix_lower) {
             continue;
         }
+        let pref = has_prefix(&name, &prefix_lower);
         let path = entry.path();
         let meta = match fs::metadata(&path) {
             Ok(m) => m,
@@ -317,18 +348,20 @@ fn complete_paths(value: &str, quote: Option<char>, mode: PathMode) -> Vec<Cand>
             display_text.push('\\');
         }
         let replacement = quote_for_line(&display_text, quote);
-        cands.push(Cand {
-            replacement,
-            display: display_text,
-            append_space_on_unique: !is_dir,
-        });
+        cands.push((
+            pref,
+            Cand {
+                replacement,
+                display: display_text,
+                append_space_on_unique: !is_dir,
+            },
+        ));
     }
     cands.sort_by(|a, b| {
-        a.display
-            .to_ascii_lowercase()
-            .cmp(&b.display.to_ascii_lowercase())
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.display.to_lowercase().cmp(&b.1.display.to_lowercase()))
     });
-    cands
+    cands.into_iter().map(|(_, c)| c).collect()
 }
 
 fn complete_env_names(value: &str, _quote: Option<char>, strip_dollar: bool) -> Vec<Cand> {
@@ -344,14 +377,17 @@ fn complete_env_names(value: &str, _quote: Option<char>, strip_dollar: bool) -> 
             prefix = rest;
         }
     }
+    let prefix_lower = prefix.to_lowercase();
     let mut names: Vec<String> = env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
-        .filter(|n| {
-            n.to_ascii_lowercase()
-                .starts_with(&prefix.to_ascii_lowercase())
-        })
+        .filter(|n| fuzzy_matches(n, &prefix_lower))
         .collect();
-    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    names.sort_by(|a, b| {
+        let ap = has_prefix(a, &prefix_lower);
+        let bp = has_prefix(b, &prefix_lower);
+        bp.cmp(&ap)
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    });
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
         .into_iter()
@@ -809,25 +845,29 @@ fn git_option_takes_value(a: &str) -> bool {
 }
 
 fn filter_string_cands(items: &[&str], prefix: &str, append_space: bool) -> Vec<Cand> {
-    let p = prefix.to_ascii_lowercase();
+    let p = prefix.to_lowercase();
     let mut out: Vec<Cand> = items
         .iter()
-        .filter(|s| s.to_ascii_lowercase().starts_with(&p))
+        .filter(|s| fuzzy_matches(s, &p))
         .map(|s| Cand {
             replacement: (*s).to_owned(),
             display: (*s).to_owned(),
             append_space_on_unique: append_space,
         })
         .collect();
-    out.sort_by(|a, b| a.replacement.cmp(&b.replacement));
+    out.sort_by(|a, b| {
+        let ap = has_prefix(&a.display, &p);
+        let bp = has_prefix(&b.display, &p);
+        bp.cmp(&ap).then_with(|| a.replacement.cmp(&b.replacement))
+    });
     out
 }
 
 fn filter_names(items: Vec<String>, prefix: &str, append_space: bool) -> Vec<Cand> {
-    let p = prefix.to_ascii_lowercase();
+    let p = prefix.to_lowercase();
     let mut out: Vec<Cand> = items
         .into_iter()
-        .filter(|s| s.to_ascii_lowercase().starts_with(&p))
+        .filter(|s| fuzzy_matches(s, &p))
         .map(|s| Cand {
             replacement: s.clone(),
             display: s,
@@ -835,9 +875,10 @@ fn filter_names(items: Vec<String>, prefix: &str, append_space: bool) -> Vec<Can
         })
         .collect();
     out.sort_by(|a, b| {
-        a.display
-            .to_ascii_lowercase()
-            .cmp(&b.display.to_ascii_lowercase())
+        let ap = has_prefix(&a.display, &p);
+        let bp = has_prefix(&b.display, &p);
+        bp.cmp(&ap)
+            .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
     });
     out.dedup_by(|a, b| a.replacement.eq_ignore_ascii_case(&b.replacement));
     out
@@ -848,28 +889,40 @@ fn git_branch_candidates(cwd: &Path, prefix: &str) -> Vec<Cand> {
     names.extend(git::remote_branches(cwd));
     names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let p = prefix.to_ascii_lowercase();
+    let p = prefix.to_lowercase();
     let mut out: Vec<Cand> = names
         .into_iter()
-        .filter(|b| b.to_ascii_lowercase().starts_with(&p))
+        .filter(|b| fuzzy_matches(b, &p))
         .map(|b| Cand {
             replacement: b.clone(),
             display: b,
             append_space_on_unique: true,
         })
         .collect();
+    out.sort_by(|a, b| {
+        let ap = has_prefix(&a.display, &p);
+        let bp = has_prefix(&b.display, &p);
+        bp.cmp(&ap)
+            .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
+    });
     if out.is_empty() {
         let mut tags = git::tags(cwd);
         tags.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
         out = tags
             .into_iter()
-            .filter(|t| t.to_ascii_lowercase().starts_with(&p))
+            .filter(|t| fuzzy_matches(t, &p))
             .map(|t| Cand {
                 replacement: t.clone(),
                 display: t,
                 append_space_on_unique: true,
             })
             .collect();
+        out.sort_by(|a, b| {
+            let ap = has_prefix(&a.display, &p);
+            let bp = has_prefix(&b.display, &p);
+            bp.cmp(&ap)
+                .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
+        });
     }
     out
 }
@@ -1413,5 +1466,39 @@ mod tests {
         let plain = ShellHelper::new(false);
         let out = <ShellHelper as Highlighter>::highlight_hint(&plain, "ello");
         assert_eq!(out.as_ref(), "ello");
+    }
+
+    #[test]
+    fn ordered_characters_match_candidates_and_prefixes_come_first() {
+        assert!(fuzzy_matches("origin/main", "orm"));
+        assert!(fuzzy_matches("origin/main", "ORM"));
+        assert!(fuzzy_matches("origin/main", ""));
+        assert!(fuzzy_matches("origin/main", "omn"));
+        assert!(!fuzzy_matches("origin/main", "mro"));
+        assert!(!fuzzy_matches("origin/main", "orx"));
+
+        let cands = filter_string_cands(
+            &["archive", "checkout", "clone", "config", "describe"],
+            "c",
+            true,
+        );
+        let names: Vec<&str> = cands.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(
+            names,
+            ["checkout", "clone", "config", "archive", "describe"],
+            "prefix matches stay first"
+        );
+
+        let cands = filter_string_cands(
+            &["archive", "checkout", "clone", "config", "describe"],
+            "ch",
+            true,
+        );
+        let names: Vec<&str> = cands.iter().map(|c| c.display.as_str()).collect();
+        assert_eq!(
+            names,
+            ["checkout", "archive"],
+            "ordered characters include non-prefix matches"
+        );
     }
 }

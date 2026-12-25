@@ -195,6 +195,13 @@ pub fn run(
 /// Recompute candidates from the edited line at its cursor and reset the selection.
 /// Returns false when nothing matches any more (the caller then closes the panel).
 fn refresh(helper: &ShellHelper, request: &mut PickRequest, selected: &mut usize) -> bool {
+    // With every character deleted there is no completion prompt to keep showing:
+    // the caller closes the panel and returns to the ordinary empty line.
+    if request.line.trim().is_empty() {
+        request.candidates.clear();
+        *selected = 0;
+        return false;
+    }
     let (start, candidates) = helper.pick_candidates(&request.line, request.pos);
     request.start = start;
     request.candidates = candidates;
