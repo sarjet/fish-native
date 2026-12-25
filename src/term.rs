@@ -5,6 +5,12 @@
 pub enum PickerKey {
     Tab,
     BackTab,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
     Enter,
     Escape,
     Interrupt,
@@ -43,6 +49,12 @@ mod win {
     const VK_TAB: u16 = 0x09;
     const VK_RETURN: u16 = 0x0D;
     const VK_ESCAPE: u16 = 0x1B;
+    const VK_PAGEUP: u16 = 0x21;
+    const VK_PAGEDOWN: u16 = 0x22;
+    const VK_LEFT: u16 = 0x25;
+    const VK_UP: u16 = 0x26;
+    const VK_RIGHT: u16 = 0x27;
+    const VK_DOWN: u16 = 0x28;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -241,6 +253,12 @@ mod win {
                     VK_RETURN => return PickerKey::Enter,
                     VK_ESCAPE => return PickerKey::Escape,
                     VK_BACK => return PickerKey::Char('\x08'),
+                    VK_LEFT => return PickerKey::Left,
+                    VK_RIGHT => return PickerKey::Right,
+                    VK_UP => return PickerKey::Up,
+                    VK_DOWN => return PickerKey::Down,
+                    VK_PAGEUP => return PickerKey::PageUp,
+                    VK_PAGEDOWN => return PickerKey::PageDown,
                     _ => {}
                 }
                 if key.unicode_char != 0 {

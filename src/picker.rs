@@ -18,6 +18,12 @@ pub enum PickerOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Grid {
+    ncols: usize,
+    per_page: usize,
+}
+
 /// Show an incremental completion menu:
 /// - Tab completes the next candidate and moves the white selection there;
 /// - Shift+Tab goes back to the previous candidate;
@@ -69,7 +75,7 @@ pub fn run(
 
     loop {
         let (rows, cols) = term::console_size();
-        draw(
+        let grid = draw(
             &mut drawn_rows,
             prompt,
             &request,
@@ -79,6 +85,7 @@ pub fn run(
             cols,
             color,
         );
+        let count = request.candidates.len();
         match input.read_key() {
             PickerKey::Tab => {
                 if !request.candidates.is_empty() {
@@ -90,6 +97,56 @@ pub fn run(
                 if !request.candidates.is_empty() {
                     selected = (selected + request.candidates.len() - 1) % request.candidates.len();
                     current = candidate_line(&request, selected);
+                }
+            }
+            PickerKey::Right => {
+                if selected + 1 < count {
+                    selected += 1;
+                    current = candidate_line(&request, selected);
+                }
+            }
+            PickerKey::Left => {
+                if selected > 0 && count > 0 {
+                    selected -= 1;
+                    current = candidate_line(&request, selected);
+                }
+            }
+            PickerKey::Down => {
+                if count > 0 {
+                    let step = grid.ncols.max(1);
+                    let target = (selected + step).min(count - 1);
+                    if target != selected {
+                        selected = target;
+                        current = candidate_line(&request, selected);
+                    }
+                }
+            }
+            PickerKey::Up => {
+                if count > 0 {
+                    let step = grid.ncols.max(1);
+                    let target = selected.saturating_sub(step);
+                    if target != selected {
+                        selected = target;
+                        current = candidate_line(&request, selected);
+                    }
+                }
+            }
+            PickerKey::PageDown => {
+                if count > 0 {
+                    let target = (selected + grid.per_page.max(1)).min(count - 1);
+                    if target != selected {
+                        selected = target;
+                        current = candidate_line(&request, selected);
+                    }
+                }
+            }
+            PickerKey::PageUp => {
+                if count > 0 {
+                    let target = selected.saturating_sub(grid.per_page.max(1));
+                    if target != selected {
+                        selected = target;
+                        current = candidate_line(&request, selected);
+                    }
                 }
             }
             PickerKey::Enter => {
@@ -203,6 +260,22 @@ fn clear(drawn_rows: &mut usize) {
     *drawn_rows = 0;
 }
 
+/// How many candidate columns fit: each one is the widest display plus a two-space gap.
+fn grid_columns(request: &PickRequest, cols: usize) -> (usize, usize) {
+    let cap = cols.saturating_sub(4).max(8);
+    let max_item_width = request
+        .candidates
+        .iter()
+        .map(|c| UnicodeWidthStr::width(truncate_to_width(&c.display, cap).as_str()))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let width_per_col = max_item_width + 2;
+    let usable = cols.saturating_sub(1).max(1);
+    let ncols = (usable / width_per_col).max(1);
+    (ncols, max_item_width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     drawn_rows: &mut usize,
@@ -213,7 +286,7 @@ fn draw(
     rows: usize,
     cols: usize,
     color: bool,
-) {
+) -> Grid {
     clear(drawn_rows);
     let prompt_raw = prompt.raw();
     let line_highlight = completion::highlight_line(current, color);
@@ -221,40 +294,46 @@ fn draw(
     let prompt_rows = total_width.div_ceil(cols.max(1)).max(1);
 
     let total = request.candidates.len();
-    let available = rows.saturating_sub(prompt_rows + 2).max(1);
-    let visible = total.min(available);
-    let start = if total <= visible {
+    let (ncols, max_item_width) = grid_columns(request, cols);
+    let available_rows = rows.saturating_sub(prompt_rows + 2).max(1);
+    let per_page = (ncols * available_rows).max(1);
+    let page_start = if total == 0 {
         0
     } else {
-        (selected.saturating_sub(visible / 2)).min(total - visible)
+        (selected / per_page) * per_page
     };
-    let end = start + visible;
+    let page_end = (page_start + per_page).min(total);
+    let page_rows = if total == 0 {
+        0
+    } else {
+        (page_end - page_start).div_ceil(ncols)
+    };
     let cap = cols.saturating_sub(4).max(8);
-    let max_item_width = request
-        .candidates
-        .iter()
-        .map(|c| UnicodeWidthStr::width(truncate_to_width(&c.display, cap).as_str()))
-        .max()
-        .unwrap_or(1)
-        .max(1);
 
     let mut out = String::new();
     out.push_str(prompt.styled());
     out.push_str(&line_highlight);
     out.push('\n');
 
-    for idx in start..end {
-        let shown = truncate_to_width(&request.candidates[idx].display, cap);
-        let width = UnicodeWidthStr::width(shown.as_str());
-        let pad = " ".repeat(max_item_width.saturating_sub(width));
-        let cell = format!(" {shown}{pad} ");
-        if idx == selected {
-            // Black text on a white background for the selected candidate.
-            out.push_str("\x1b[30;47m");
-            out.push_str(&cell);
-            out.push_str("\x1b[0m");
-        } else {
-            out.push_str(&cell);
+    // The pager is a row-major grid, several candidates per line, like fish's pager.
+    for row in 0..page_rows {
+        for col in 0..ncols {
+            let idx = page_start + row * ncols + col;
+            if idx >= page_end {
+                break;
+            }
+            let shown = truncate_to_width(&request.candidates[idx].display, cap);
+            let width = UnicodeWidthStr::width(shown.as_str());
+            let pad = " ".repeat(max_item_width.saturating_sub(width));
+            let cell = format!(" {shown}{pad} ");
+            if idx == selected {
+                // Black text on a white background for the selected candidate.
+                out.push_str("\x1b[30;47m");
+                out.push_str(&cell);
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(&cell);
+            }
         }
         out.push('\n');
     }
@@ -262,13 +341,10 @@ fn draw(
     let footer = if total == 0 {
         "  无匹配   输入字母筛选 / Backspace 删除   Esc 返回编辑".to_owned()
     } else {
-        let shown_range = if total > visible {
-            format!("{}-{} of {}", start + 1, end, total)
-        } else {
-            format!("{}/{}", selected + 1, total)
-        };
         format!(
-            "  候选 {shown_range}   Tab 下一个   Shift+Tab 上一个   字母筛选   Enter 确认   Esc 取消"
+            "  候选 {}/{}   Tab/→:下个  Shift+Tab/←:上个  ↑↓:选择  字母:筛选  Enter:确认  Esc:取消",
+            selected + 1,
+            total
         )
     };
     let footer = truncate_to_width(&footer, cols.saturating_sub(1).max(8));
@@ -280,7 +356,8 @@ fn draw(
         out.push_str(&footer);
     }
     write_out(&out);
-    *drawn_rows = prompt_rows + (end - start) + 1;
+    *drawn_rows = prompt_rows + page_rows + 1;
+    Grid { ncols, per_page }
 }
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
@@ -302,4 +379,56 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     }
     out.push('\u{2026}');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::completion::PickCandidate;
+
+    fn request(displays: &[&str]) -> PickRequest {
+        PickRequest {
+            line: String::new(),
+            start: 0,
+            pos: 0,
+            candidates: displays
+                .iter()
+                .map(|d| PickCandidate {
+                    replacement: (*d).to_owned(),
+                    display: (*d).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pager_shows_several_candidates_per_row() {
+        let displays: Vec<String> = (0..20).map(|i| format!("zgeo{i:02}")).collect();
+        let refs: Vec<&str> = displays.iter().map(String::as_str).collect();
+        let (ncols, max_width) = grid_columns(&request(&refs), 120);
+        assert_eq!(max_width, 6);
+        assert_eq!(
+            ncols, 14,
+            "120 columns fit fourteen 6-wide candidates with a two-space gap"
+        );
+        assert!(ncols * (max_width + 2) <= 119);
+        assert!(ncols > 1, "the pager must put several candidates on a row");
+    }
+
+    #[test]
+    fn pager_falls_back_to_one_column_for_very_long_candidates() {
+        let big = "x".repeat(120);
+        let (ncols, max_width) = grid_columns(&request(&[big.as_str(), "short"]), 80);
+        assert_eq!(ncols, 1);
+        assert_eq!(
+            max_width, 76,
+            "long candidates are truncated to the terminal width"
+        );
+    }
+
+    #[test]
+    fn pager_narrow_terminal_still_uses_one_column() {
+        let (ncols, _) = grid_columns(&request(&["alpha", "beta", "gamma"]), 12);
+        assert_eq!(ncols, 1);
+    }
 }

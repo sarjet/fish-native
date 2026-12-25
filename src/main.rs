@@ -42,17 +42,19 @@ Options:
       --no-color            Disable ANSI colors
 
 Interactive keys:
-  Tab             complete commands, paths, git subcommands and branches
-  Shift+Tab       previous candidate in the Tab completion menu
-  Enter / Esc     accept / cancel the Tab completion menu
-  Up / Down       history
+  Tab             complete; a multi-candidate completion opens the fish pager
+  Shift+Tab       previous candidate in the pager
+  Right / Ctrl+F  accept a gray autosuggestion at the end of the line
+  Up / Down       history (outside the pager)
   Ctrl+C          cancel the current line / interrupt a child process
   Ctrl+D          exit an empty line
   Ctrl+L          clear screen
 
-Tab completion menu (opened by Tab when there are multiple candidates):
-  Tab             complete the next candidate and move the white selected bar
-  Shift+Tab       go back to the previous candidate
+Completion pager (several candidates per row, fish-style):
+  Tab / Right     next candidate
+  Shift+Tab / Left  previous candidate
+  Up / Down       previous / next row
+  PgUp / PgDn     jump a page
   type letters    keep typing at the remembered position; filter and refresh the list
   Backspace       delete the last typed filter character
   Space           accept the current candidate and return to normal editing
@@ -106,6 +108,27 @@ impl ConditionalEventHandler for CompletionTabHandler {
             }
         }
         None
+    }
+}
+
+/// Right arrow (and Ctrl+F) accepts a fish-style autosuggestion when the cursor is
+/// at the end of the line; otherwise the key keeps its normal cursor movement.
+#[derive(Clone, Copy)]
+struct AcceptHintHandler;
+
+impl ConditionalEventHandler for AcceptHintHandler {
+    fn handle(
+        &self,
+        _evt: &Event,
+        _n: RepeatCount,
+        _positive: bool,
+        ctx: &EventContext,
+    ) -> Option<Cmd> {
+        if ctx.has_hint() && ctx.pos() == ctx.line().len() {
+            Some(Cmd::CompleteHint)
+        } else {
+            None
+        }
     }
 }
 
@@ -279,6 +302,16 @@ fn run_interactive(color: bool) -> i32 {
     editor.bind_sequence(
         KeyEvent(KeyCode::Char('I'), Modifiers::CTRL),
         EventHandler::Conditional(Box::new(tab_handler)),
+    );
+
+    // fish accepts an autosuggestion with the Right arrow or Ctrl+F when the cursor is at the end.
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Right, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(AcceptHintHandler)),
+    );
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Char('F'), Modifiers::CTRL),
+        EventHandler::Conditional(Box::new(AcceptHintHandler)),
     );
 
     let hist = history_path();
