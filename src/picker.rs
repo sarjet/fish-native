@@ -24,16 +24,13 @@ struct Grid {
     per_page: usize,
 }
 
-/// Show an incremental completion menu:
-/// - Tab completes the next candidate and moves the white selection there;
-/// - Shift+Tab goes back to the previous candidate;
-/// - Typing letters edits the remembered part of the line and refreshes the
-///   candidate list (it does not append to the completed candidate);
-/// - Backspace removes the last typed filter character;
-/// - Space accepts the current candidate and returns to normal editing;
-/// - Enter accepts the current completed line and executes it;
-/// - Esc returns to normal editing, keeping typed letters and the cursor
-///   position remembered from before Tab.
+/// Show the non-intrusive completion panel.
+///
+/// The typed line and cursor are not changed when the panel opens or while the arrow
+/// keys move the highlight: only Tab accepts the selected candidate. Printable text,
+/// Backspace and Delete edit the actual line at its cursor and refresh the candidates.
+/// Enter runs the line as typed; Esc closes the panel and hands the unchanged line
+/// back to the normal editor. Space is an ordinary character here.
 pub fn run(
     mut request: PickRequest,
     prompt: &FishPrompt,
@@ -55,15 +52,11 @@ pub fn run(
             };
         }
     };
-    // Position where the original completion started (before Tab). Typed
-    // filter letters are inserted at request.pos, which starts here; Backspace
-    // may only remove those newly typed characters.
-    let typed_floor = request.pos;
     let mut selected = 0usize;
-    let mut current = display_line(&request, selected);
     let mut drawn_rows = 0usize;
+    let mut cursor_up = 0usize;
 
-    // rustyline prints a newline before returning Interrupted; remove the
+    // Rustyline prints a newline before returning Interrupted; remove the
     // original prompt line it left behind so the picker is not duplicated.
     let (_, cols) = term::console_size();
     let old_width =
@@ -77,9 +70,9 @@ pub fn run(
         let (rows, cols) = term::console_size();
         let grid = draw(
             &mut drawn_rows,
+            &mut cursor_up,
             prompt,
             &request,
-            &current,
             selected,
             rows,
             cols,
@@ -88,79 +81,58 @@ pub fn run(
         let count = request.candidates.len();
         match input.read_key() {
             PickerKey::Tab => {
-                // Tab accepts the candidate chosen with the arrow keys: it fills the
-                // line for normal editing and closes the pager (it no longer moves
-                // to the next candidate).
-                clear(&mut drawn_rows);
+                // Tab accepts the highlighted candidate: fill the line for normal
+                // editing and close the panel. The line was untouched before this.
+                clear(&mut drawn_rows, &mut cursor_up);
                 if count > 0 {
-                    let line = current.clone();
+                    let line = candidate_line(&request, selected);
                     let pos = request.start + request.candidates[selected].replacement.len();
                     return PickerOutcome::Edit { line, pos };
                 }
                 return PickerOutcome::Edit {
-                    line: request.line.clone(),
+                    line: request.line,
                     pos: request.pos,
                 };
             }
             PickerKey::BackTab => {
-                if !request.candidates.is_empty() {
-                    selected = (selected + request.candidates.len() - 1) % request.candidates.len();
-                    current = candidate_line(&request, selected);
+                if count > 0 {
+                    selected = (selected + count - 1) % count;
                 }
             }
             PickerKey::Right => {
                 if selected + 1 < count {
                     selected += 1;
-                    current = candidate_line(&request, selected);
                 }
             }
             PickerKey::Left => {
-                if selected > 0 && count > 0 {
+                if selected > 0 {
                     selected -= 1;
-                    current = candidate_line(&request, selected);
                 }
             }
             PickerKey::Down => {
                 if count > 0 {
-                    let step = grid.ncols.max(1);
-                    let target = (selected + step).min(count - 1);
-                    if target != selected {
-                        selected = target;
-                        current = candidate_line(&request, selected);
-                    }
+                    selected = (selected + grid.ncols.max(1)).min(count - 1);
                 }
             }
             PickerKey::Up => {
                 if count > 0 {
-                    let step = grid.ncols.max(1);
-                    let target = selected.saturating_sub(step);
-                    if target != selected {
-                        selected = target;
-                        current = candidate_line(&request, selected);
-                    }
+                    selected = selected.saturating_sub(grid.ncols.max(1));
                 }
             }
             PickerKey::PageDown => {
                 if count > 0 {
-                    let target = (selected + grid.per_page.max(1)).min(count - 1);
-                    if target != selected {
-                        selected = target;
-                        current = candidate_line(&request, selected);
-                    }
+                    selected = (selected + grid.per_page.max(1)).min(count - 1);
                 }
             }
             PickerKey::PageUp => {
                 if count > 0 {
-                    let target = selected.saturating_sub(grid.per_page.max(1));
-                    if target != selected {
-                        selected = target;
-                        current = candidate_line(&request, selected);
-                    }
+                    selected = selected.saturating_sub(grid.per_page.max(1));
                 }
             }
             PickerKey::Enter => {
-                let line = current.clone();
-                clear(&mut drawn_rows);
+                // Enter runs exactly what was typed; only Tab replaces the line.
+                let line = request.line.clone();
+                clear(&mut drawn_rows, &mut cursor_up);
                 let mut out = String::new();
                 out.push_str(prompt.styled());
                 out.push_str(&completion::highlight_line(&line, color));
@@ -169,78 +141,68 @@ pub fn run(
                 return PickerOutcome::Execute(line);
             }
             PickerKey::Escape => {
-                clear(&mut drawn_rows);
-                // Keep the query line, including letters typed since Tab, and
-                // the cursor position remembered from the start of completion.
+                clear(&mut drawn_rows, &mut cursor_up);
                 return PickerOutcome::Edit {
-                    line: request.line.clone(),
+                    line: request.line,
                     pos: request.pos,
                 };
             }
             PickerKey::Interrupt => {
-                clear(&mut drawn_rows);
+                clear(&mut drawn_rows, &mut cursor_up);
                 return PickerOutcome::Cancelled;
             }
             PickerKey::Resize => {
-                clear(&mut drawn_rows);
+                clear(&mut drawn_rows, &mut cursor_up);
             }
-            PickerKey::Char(' ') => {
-                // Accepting with space leaves the menu for normal editing so
-                // the user can keep typing arguments after the completion.
-                let mut line = current.clone();
-                let mut pos;
-                if request.candidates.is_empty() {
-                    line.insert(request.pos, ' ');
-                    pos = request.pos + 1;
-                } else {
-                    pos = request.start + request.candidates[selected].replacement.len();
-                    if request.pos == request.line.len() && !line.ends_with(' ') {
-                        line.push(' ');
-                        pos = line.len();
+            PickerKey::Delete => {
+                if delete_at_cursor(&mut request.line, &mut request.pos) {
+                    if !refresh(helper, &mut request, &mut selected) {
+                        clear(&mut drawn_rows, &mut cursor_up);
+                        return PickerOutcome::Edit {
+                            line: request.line,
+                            pos: request.pos,
+                        };
                     }
                 }
-                clear(&mut drawn_rows);
-                return PickerOutcome::Edit { line, pos };
             }
             PickerKey::Char('\x08') => {
-                if request.pos > typed_floor {
-                    if let Some(ch) = request.line[..request.pos].chars().next_back() {
-                        let idx = request.pos - ch.len_utf8();
-                        request.line.remove(idx);
-                        request.pos = idx;
-                        current = refilter(helper, &mut request, &mut selected);
+                if delete_before_cursor(&mut request.line, &mut request.pos) {
+                    if !refresh(helper, &mut request, &mut selected) {
+                        clear(&mut drawn_rows, &mut cursor_up);
+                        return PickerOutcome::Edit {
+                            line: request.line,
+                            pos: request.pos,
+                        };
                     }
                 }
             }
             PickerKey::Char(c) if !c.is_control() => {
                 request.line.insert(request.pos, c);
                 request.pos += c.len_utf8();
-                current = refilter(helper, &mut request, &mut selected);
+                if !refresh(helper, &mut request, &mut selected) {
+                    clear(&mut drawn_rows, &mut cursor_up);
+                    return PickerOutcome::Edit {
+                        line: request.line,
+                        pos: request.pos,
+                    };
+                }
             }
             _ => {}
         }
     }
 }
 
-/// Recompute candidates for request.line[..request.pos] and reset the
-/// selection to the first (or no) match. The cursor position remembered in
-/// request.pos is untouched.
-fn refilter(helper: &ShellHelper, request: &mut PickRequest, selected: &mut usize) -> String {
+/// Recompute candidates from the edited line at its cursor and reset the selection.
+/// Returns false when nothing matches any more (the caller then closes the panel).
+fn refresh(helper: &ShellHelper, request: &mut PickRequest, selected: &mut usize) -> bool {
     let (start, candidates) = helper.pick_candidates(&request.line, request.pos);
     request.start = start;
     request.candidates = candidates;
     *selected = 0;
-    display_line(request, 0)
+    !request.candidates.is_empty()
 }
 
-fn display_line(request: &PickRequest, index: usize) -> String {
-    if request.candidates.is_empty() {
-        request.line.clone()
-    } else {
-        candidate_line(request, index)
-    }
-}
-
+/// The line produced by accepting one candidate at the current cursor position.
 fn candidate_line(request: &PickRequest, index: usize) -> String {
     let mut line = String::new();
     line.push_str(&request.line[..request.start]);
@@ -249,48 +211,27 @@ fn candidate_line(request: &PickRequest, index: usize) -> String {
     line
 }
 
-/// The command line as shown while the pager is open. The typed part keeps the normal
-/// syntax highlight, while the newly completed part of the selected candidate is muted gray:
-/// it is only a preview until Tab accepts it. (Without color it is plain text, as usual.)
-fn preview_line(request: &PickRequest, current: &str, selected: usize, color: bool) -> String {
-    if !color || request.candidates.is_empty() {
-        return completion::highlight_line(current, color);
+/// Backspace: remove the character before the cursor. False when at the start.
+fn delete_before_cursor(line: &mut String, pos: &mut usize) -> bool {
+    if *pos == 0 {
+        return false;
     }
-    let replacement = &request.candidates[selected].replacement;
-    let typed_token = &request.line[request.start..request.pos];
-    let common = common_prefix_len(typed_token, replacement);
-    let (typed_part, hint_part) = replacement.split_at(common);
-    let mut out = String::new();
-    if common > 0 {
-        let typed_line = format!("{}{}", &request.line[..request.start], typed_part);
-        out.push_str(&completion::highlight_line(&typed_line, color));
-    } else {
-        out.push_str(&completion::highlight_line(
-            &request.line[..request.start],
-            color,
-        ));
-    }
-    if !hint_part.is_empty() {
-        out.push_str(HINT_STYLE);
-        out.push_str(hint_part);
-        out.push_str(RESET);
-    }
-    let suffix = &request.line[request.pos..];
-    if !suffix.is_empty() {
-        out.push_str(&completion::highlight_line(suffix, color));
-    }
-    out
+    let Some(ch) = line[..*pos].chars().next_back() else {
+        return false;
+    };
+    let idx = *pos - ch.len_utf8();
+    line.remove(idx);
+    *pos = idx;
+    true
 }
 
-fn common_prefix_len(a: &str, b: &str) -> usize {
-    let mut bytes = 0usize;
-    for (x, y) in a.chars().zip(b.chars()) {
-        if x != y {
-            break;
-        }
-        bytes += x.len_utf8();
+/// Delete: remove the character at the cursor. False when at the end.
+fn delete_at_cursor(line: &mut String, pos: &mut usize) -> bool {
+    if *pos >= line.len() {
+        return false;
     }
-    bytes
+    line.remove(*pos);
+    true
 }
 
 fn write_out(s: &str) {
@@ -299,12 +240,18 @@ fn write_out(s: &str) {
     let _ = out.flush();
 }
 
-/// Move back to the first row of our picker drawing and clear it.
-fn clear(drawn_rows: &mut usize) {
+/// Move back to the first row of our picker drawing and clear it. The terminal cursor is
+/// parked on the typed line (not at the footer), so first go down to the footer row.
+fn clear(drawn_rows: &mut usize, cursor_up: &mut usize) {
     if *drawn_rows == 0 {
         return;
     }
-    let mut out = String::from("\r");
+    let mut out = String::new();
+    if *cursor_up > 0 {
+        out.push_str(&format!("\x1b[{}B", *cursor_up));
+        *cursor_up = 0;
+    }
+    out.push('\r');
     if *drawn_rows > 1 {
         out.push_str(&format!("\x1b[{}A", *drawn_rows - 1));
     }
@@ -332,18 +279,19 @@ fn grid_columns(request: &PickRequest, cols: usize) -> (usize, usize) {
 #[allow(clippy::too_many_arguments)]
 fn draw(
     drawn_rows: &mut usize,
+    cursor_up: &mut usize,
     prompt: &FishPrompt,
     request: &PickRequest,
-    current: &str,
     selected: usize,
     rows: usize,
     cols: usize,
     color: bool,
 ) -> Grid {
-    clear(drawn_rows);
+    clear(drawn_rows, cursor_up);
     let prompt_raw = prompt.raw();
-    let line_highlight = preview_line(request, current, selected, color);
-    let total_width = UnicodeWidthStr::width(prompt_raw) + UnicodeWidthStr::width(current);
+    let line_highlight = completion::highlight_line(&request.line, color);
+    let total_width =
+        UnicodeWidthStr::width(prompt_raw) + UnicodeWidthStr::width(request.line.as_str());
     let prompt_rows = total_width.div_ceil(cols.max(1)).max(1);
 
     let total = request.candidates.len();
@@ -397,7 +345,7 @@ fn draw(
         "  无匹配   输入字母筛选 / Backspace 删除   Esc 返回编辑".to_owned()
     } else {
         format!(
-            "  候选 {}/{}   ←→↑↓:选择  Tab:完成  Shift+Tab:上个  字母:筛选  Enter:确认  Esc:取消",
+            "  候选 {}/{}   ←→↑↓:选择  Tab:完成  Shift+Tab:上个  字母:筛选  Enter:执行  Esc:关闭",
             selected + 1,
             total
         )
@@ -410,8 +358,27 @@ fn draw(
     } else {
         out.push_str(&footer);
     }
+
+    // Park the real terminal cursor on the typed line at request.pos, so Backspace and
+    // Delete visibly act at the right character (the line itself is never replaced by
+    // a candidate preview while the panel is open).
+    let cursor_abs =
+        UnicodeWidthStr::width(prompt_raw) + UnicodeWidthStr::width(&request.line[..request.pos]);
+    let cursor_row = (cursor_abs / cols.max(1)).min(prompt_rows.saturating_sub(1));
+    let cursor_col = cursor_abs % cols.max(1);
+    let bottom_row = prompt_rows + page_rows;
+    let up = bottom_row.saturating_sub(cursor_row);
+    if up > 0 {
+        out.push_str(&format!("\x1b[{up}A"));
+    }
+    out.push('\r');
+    if cursor_col > 0 {
+        out.push_str(&format!("\x1b[{cursor_col}C"));
+    }
     write_out(&out);
+
     *drawn_rows = prompt_rows + page_rows + 1;
+    *cursor_up = up;
     Grid { ncols, per_page }
 }
 
@@ -482,32 +449,45 @@ mod tests {
     }
 
     #[test]
-    fn preview_grays_only_the_completed_part_and_keeps_typed_text_highlighted() {
-        let req = PickRequest {
-            line: "git c".to_string(),
-            start: 4,
-            pos: 5,
-            candidates: vec![PickCandidate {
-                replacement: "checkout ".to_string(),
-                display: "checkout".to_string(),
-            }],
-        };
-        let shown = preview_line(&req, "git checkout ", 0, true);
-        assert!(
-            shown.contains("\x1b[90mheckout \x1b[0m"),
-            "the newly completed part is gray: {shown:?}"
-        );
-        assert!(
-            shown.contains("c") && shown.contains("\x1b[1;36mgit\x1b[0m"),
-            "the typed part keeps syntax color: {shown:?}"
-        );
-        assert_eq!(
-            preview_line(&req, "git checkout ", 0, false),
-            "git checkout ",
-            "no color mode stays plain"
-        );
-        assert_eq!(common_prefix_len("fea", "feature/alpha "), 3);
-        assert_eq!(common_prefix_len("", "checkout "), 0);
+    fn tab_acceptance_fills_the_selected_candidate_without_touching_the_query() {
+        let mut req = request(&["checkout ", "cherry-pick "]);
+        req.line = "git c".to_string();
+        req.start = 4;
+        req.pos = 5;
+        assert_eq!(candidate_line(&req, 0), "git checkout ");
+        assert_eq!(candidate_line(&req, 1), "git cherry-pick ");
+        // Merely selecting a candidate does not mutate the typed request.
+        assert_eq!(req.line, "git c");
+        assert_eq!(req.pos, 5);
+
+        let mut mid = request(&["checkout"]);
+        mid.line = "git c --help".to_string();
+        mid.start = 4;
+        mid.pos = 5;
+        assert_eq!(candidate_line(&mid, 0), "git checkout --help");
+    }
+
+    #[test]
+    fn backspace_and_delete_edit_the_actual_typed_line() {
+        let mut line = "git ch".to_string();
+        let mut pos = line.len();
+        assert!(delete_before_cursor(&mut line, &mut pos));
+        assert_eq!((line.as_str(), pos), ("git c", 5));
+        assert!(delete_before_cursor(&mut line, &mut pos));
+        assert_eq!((line.as_str(), pos), ("git ", 4));
+        assert!(delete_before_cursor(&mut line, &mut pos));
+        assert_eq!((line.as_str(), pos), ("git", 3));
+        pos = 0;
+        assert!(!delete_before_cursor(&mut line, &mut pos));
+        assert_eq!((line.as_str(), pos), ("git", 0));
+
+        let mut line = "git cx".to_string();
+        let mut pos = 5; // on x
+        assert!(delete_at_cursor(&mut line, &mut pos));
+        assert_eq!((line.as_str(), pos), ("git c", 5));
+        assert!(!delete_at_cursor(&mut line, &mut pos));
+        line.insert(pos, 'h');
+        assert_eq!(line, "git ch");
     }
 
     #[test]

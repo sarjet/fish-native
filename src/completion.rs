@@ -1021,6 +1021,24 @@ impl ShellHelper {
             candidates,
         })
     }
+
+    /// Candidates for the idle auto-completion popup. Unlike a manual Tab this may contain a
+    /// single candidate (and the line is never changed until the user presses Tab to accept).
+    pub fn auto_request(&self, line: &str, pos: usize) -> Option<PickRequest> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        let (start, candidates) = self.pick_candidates(line, pos);
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(PickRequest {
+            line: line.to_owned(),
+            start,
+            pos,
+            candidates,
+        })
+    }
 }
 
 /// One candidate shown by the interactive completion picker.

@@ -1,0 +1,2 @@
+local:
+  autocomplete: 2 #sec  (seconds of idle time before the completion panel pops up; 0 disables it; default 2 when this file or key is missing)

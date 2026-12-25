@@ -11,6 +11,7 @@ pub enum PickerKey {
     Right,
     PageUp,
     PageDown,
+    Delete,
     Enter,
     Escape,
     Interrupt,
@@ -47,6 +48,8 @@ mod win {
 
     const VK_BACK: u16 = 0x08;
     const VK_TAB: u16 = 0x09;
+    const VK_DELETE: u16 = 0x2E;
+    const VK_F12: u16 = 0x7B;
     const VK_RETURN: u16 = 0x0D;
     const VK_ESCAPE: u16 = 0x1B;
     const VK_PAGEUP: u16 = 0x21;
@@ -124,6 +127,12 @@ mod win {
             lp_buffer: *mut InputRecord,
             n_length: Dword,
             lp_number_of_events_read: *mut Dword,
+        ) -> Bool;
+        fn WriteConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *const InputRecord,
+            n_length: Dword,
+            lp_number_of_events_written: *mut Dword,
         ) -> Bool;
         fn GetConsoleScreenBufferInfo(
             h_console_output: Handle,
@@ -253,6 +262,7 @@ mod win {
                     VK_RETURN => return PickerKey::Enter,
                     VK_ESCAPE => return PickerKey::Escape,
                     VK_BACK => return PickerKey::Char('\x08'),
+                    VK_DELETE => return PickerKey::Delete,
                     VK_LEFT => return PickerKey::Left,
                     VK_RIGHT => return PickerKey::Right,
                     VK_UP => return PickerKey::Up,
@@ -271,6 +281,34 @@ mod win {
         }
     }
 
+    /// Queue an idle-completion trigger in the console input buffer. The key is the
+    /// obscure Ctrl+Shift+F12, which main.rs binds to open its completion pager; it lets
+    /// a timer wake Rustyline's blocking ReadConsoleInputW without changing the line.
+    pub fn inject_idle_trigger() -> bool {
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            if handle.is_null() {
+                return false;
+            }
+            let rec = InputRecord {
+                event_type: KEY_EVENT,
+                _padding: 0,
+                event: InputEvent {
+                    key_event: KeyEventRecord {
+                        key_down: 1,
+                        repeat_count: 1,
+                        virtual_key_code: VK_F12,
+                        virtual_scan_code: 0,
+                        unicode_char: 0,
+                        control_key_state: SHIFT_PRESSED | LEFT_CTRL_PRESSED,
+                    },
+                },
+            };
+            let mut written = 0u32;
+            WriteConsoleInputW(handle, &rec, 1, &mut written) != 0 && written == 1
+        }
+    }
+
     impl Drop for PickerConsole {
         fn drop(&mut self) {
             unsafe {
@@ -281,11 +319,16 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{PickerConsole, console_size};
+pub use win::{PickerConsole, console_size, inject_idle_trigger};
 
 #[cfg(not(windows))]
 pub fn console_size() -> (usize, usize) {
     (30, 100)
+}
+
+#[cfg(not(windows))]
+pub fn inject_idle_trigger() -> bool {
+    false
 }
 
 #[cfg(not(windows))]

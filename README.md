@@ -13,6 +13,11 @@
 
     .\fish-native.exe
 
+输入停顿自动补全由 exe 旁的 `setting.yaml` 控制（默认 2 秒，不建文件也有默认 2 秒）：
+
+    local:
+      autocomplete: 2 #sec
+
 首次进入会看到：
 
     sarjet@F2 C:\Users\Administrator\Desktop\proj\fish\fish-native (native-win)>
@@ -72,51 +77,58 @@
 - 进行中的 Git 操作显示为：`(main|REBASE)`、`(main|REBASE-i)`、`(main|MERGING)`、`(main|CHERRY-PICKING)`、`(main|REVERTING)`、`(main|BISECTING)`
 - 提示符不执行 `git status`，所以不需要等待 git 进程；执行 `git checkout` / `git switch` 后会立即更新分支名
 
-### 3. Tab 补全（Windows 下用 Tab）
+### 3. 输入停顿自动补全 + Tab 补全
 
-按 `Tab` 补全：
+#### 自动弹出（setting.yaml）
 
-- **只有一个候选**：自动补全并追加空格（目录追加 `\`，文件/命令/分支等追加空格）。
-- **多个候选**：进入交互式 **fish 风格多列补全 pager**（命令名、路径、git 分支、git 子命令、选项、环境变量等所有补全都一样），在提示符下面用多列网格列出候选。
+exe 所在目录的 `setting.yaml`（如果 exe 旁没有这个文件，再找当前目录）：
 
-#### Fish 风格多列 pager（方向键选、Tab 完成、白底选中）
+    local:
+      autocomplete: 2 #sec
 
-候选在提示符下面按 **多列网格**显示：**每行显示多个候选**（fish 的 pager 风格），不是一行一个。选中的候选项为**白底黑字**，其余候选文字为**灰色**；命令行里正在预览的补全部分也为**灰色**，和你已经输入的白色文字区分开，只有按 Tab 接受后才变回正常颜色。
+- 停止按键 N 秒后，提示符下面自动弹出候选列表（pager）；默认 **2 秒**
+- 没有 `setting.yaml`、没有 `autocomplete` 键或值无效：仍按 2 秒
+- `autocomplete: 0`：关闭自动弹出；也可以写小数，如 `0.6`
+- **弹出不影响当前输入的显示**：已经输入的文字、光标位置都不变，不会预填第 1 个候选，也不会把命令行换成灰色预览
+- 弹出后：方向键只移动候选高亮；`Tab` 才把选中的候选填入命令行；继续输入、`Backspace`、`Delete` 直接编辑当前行并实时刷新候选；`Enter` 在 Tab 前按**原文**执行
+- 编辑后没有候选：pager 自动关闭，回到普通输入；按 `Esc` 关闭 pager 并保留输入，在下一次按键前不会自动再弹
+- Tab 接受候选或 Esc 关闭后，也需要有新的按键才会重新开始计时（不会立刻又弹出）
 
-- 第 1 次 `Tab`：打开补全选择（pager），并暂时把第 1 个候选作为灰色预览显示在命令行；此时**还没有完成补全**
-- 方向键 `→` / `←`：下一个 / 上一个候选；`↑` / `↓`：按行上下移动；`PageUp` / `PageDown`：翻页
-- **`Tab`：完成补全**——把当前选中的候选正式填入命令行并关闭 pager，回到普通编辑（之后按 `Enter` 执行）。**Tab 不再选择下一个候选**
-- `Shift+Tab`：回到上一个候选（仍保留）
-- **继续输入字母（实时筛选）**：pager 打开后继续输入字母/数字/`-`/`\` 等可打印字符，会回到 **Tab 时记住的位置**，把它接在原本正在补全的前缀后面，重新计算并刷新候选网格（**不会**接在已预览的候选后面）。
-  - 例如 `git c<Tab>` 后输入 `h`：查询变为 `git ch`，候选从 6 个刷新为 2 个（checkout、cherry-pick）
-  - 再输入 `e` 仍是 2 个，再输入 `r` 只剩 cherry-pick
-  - 筛选后仍可用方向键在当前候选里选择
-- `Backspace`：删除刚输入的筛选字符并刷新列表；删到没有匹配时显示 `无匹配`，继续输入字母或 Backspace 即可恢复
-- **空格**：接受当前选中的补全并离开 pager，回到普通编辑（方便继续输入参数）
-- `Enter`：直接执行当前选中的候选
-- `Esc`：关闭 pager 回到普通编辑，**保留已经输入的字母**；光标停在 Tab 时记住的位置（继续输入会插在那里）。未输入筛选字母时就是原来的输入
-- `Ctrl+C`：取消菜单并回到新提示符（状态 130）
+#### 补全 pager（多列、白底选中、输入行不变）
+
+候选在提示符下面按 **多列网格**显示：**每行显示多个候选**（fish 的 pager 风格）。选中的候选是**白底黑字**，其余候选为**灰色**（ANSI 90）。
+
+- `Tab`（普通输入状态）：手动打开 pager（多个候选时）；命令行保持不变，直到再按 Tab 接受
+- `→` / `←`：下一个 / 上一个候选；`↑` / `↓`：按行上下移动；`PageUp` / `PageDown`：翻页
+- **`Tab`（pager 打开时）：完成补全**——把当前高亮的候选填入命令行并关闭 pager，回到普通编辑（之后按 `Enter` 执行）。Tab 不再切换下一个候选
+- `Shift+Tab`：上一个候选
+- 继续输入字母/数字/空格等可打印字符：插入在**实际光标位置**，并按新内容刷新候选（不会接在候选后面）
+- `Backspace`：删除光标前的字符；`Delete`：删除光标处的字符；删到没有候选时 pager 自动关闭
+- `Enter`：执行当前输入行**原文**，不会接受高亮候选（必须先 Tab 接受）
+- `Esc`：关闭 pager，保留当前输入行和光标
+- `Ctrl+C`：取消当前行并回到新提示符（状态 130）
 - 候选超过一屏时自动分页；底部显示 `候选 1/36` 以及按键提示
 - 文件/命令/分支候选会自动带尾随空格；目录候选带 `\`，便于继续进入子目录
+- 单个候选时：手动 Tab 走普通唯一补全；自动弹出仍可显示 1 个候选，按 Tab 接受
 - 候选沿用各补全类型的排序：路径/分支按名称、命令名按字母序等
 
 例：
 
-    git c<Tab>                # 打开 pager：6 个候选排在一行；命令行灰色预览 checkout
-    <→>                       # 方向键选择 cherry-pick（命令行灰色预览跟着变）
-    <Tab>                     # 完成补全：行变成正常的 git cherry-pick，pager 关闭
-    <Enter>                   # 执行
+    git c                    # 停 2 秒 -> 自动弹出 6 个候选；命令行仍然是 git c
+    <→>                      # 方向键选中 cherry-pick；命令行仍然是 git c
+    <Tab>                    # 完成补全：行变成 git cherry-pick（正常颜色），pager 关闭
+    <Enter>                  # 执行
 
-    git c<Tab>                # 打开 pager
-    h                         # 在记住的位置继续输入 -> git ch，刷新为 2 个候选
-    e                         # 仍 2 个
-    r                         # 只剩 cherry-pick（灰色预览）
-    <Tab>                     # 接受补全，回到普通编辑
-    <Esc>                     # 也可以取消预览回到原始输入
+    git c<Tab>               # 不等待，直接手动打开 pager；行还是 git c
+    h                        # 实际输入行变为 git ch，候选刷新为 2 个
+    <Backspace>              # 删除 h -> 回到 git c，候选恢复 6 个
+    <Delete>                 # 光标处有字符时删除那个字符
+    <Esc>                    # 关闭 pager，保持当前输入
 
-    git c --help              # 把光标移到 c 后面再按 Tab
-    <Tab>h                    # 按 git ch 刷新列表，保留 --help 后缀；Esc 后光标仍在原位置
-    cat al<Tab>i              # 路径筛选：只预览 alpine.txt；Tab 接受后可继续输入参数
+    git c --help             # 把光标移到 c 后面再按 Tab
+    <Tab>h                   # 行变为 git ch --help，保留 --help 后缀，候选刷新
+    cat al<Tab>i             # 路径筛选：行变为 cat ali，只预览 alpine.txt 的候选
+    <Tab>                    # 接受 alpine.txt
 
 #### 支持的补全类型
 
@@ -138,7 +150,7 @@
 
 - 提示符：用户/分支（亮绿，分支不再用红色显示）、主机（亮青）、路径（亮蓝）、操作状态（黄）、错误状态（红）
 - 命令行语法高亮：命令/内置命令、选项、引号字符串、`|` `&&` `||` `>` 等操作符
-- 补全预览 / 历史建议：**灰色**（ANSI 90）；候选 pager 的非选中项也是灰色，选中项白底黑字。灰色只是提示，按 Tab（或空格）接受后才成为正常颜色的输入文字
+- 补全候选 pager：**未选中项灰色**（ANSI 90）、选中项白底黑字；历史 autosuggestion 也是灰色。输入框里的原文始终保持正常语法高亮，直到 Tab 接受后才填入候选文字
 - Git 输出颜色：通过启用控制台 VT 处理保留 Git 的 ANSI 颜色
 - `ls` 目录颜色：目录蓝色、可执行文件绿色、符号链接青色
 - 默认在交互终端开启颜色；用 `--no-color` 关闭
@@ -197,7 +209,7 @@
     cargo build --release
 
 输出：`target\release\fish-native.exe`（静态 CRT，单文件即可复制运行）
-`cargo test` 会运行 30 个单元测试 + 8 个 CLI 集成测试。
+`cargo test` 会运行 34 个单元测试 + 8 个 CLI 集成测试。
 
 项目结构：
 
@@ -205,9 +217,10 @@
     src/shell.rs       执行器、内置命令、管道/重定向、外部进程
     src/parser.rs      引号/操作符词法分析与延迟变量展开
     src/completion.rs  Tab 补全、语法高亮、历史提示
+    src/config.rs      setting.yaml 的 local.autocomplete 读取（默认 2s）
     src/git.rs         直接读取 .git 分支/操作状态、分支/标签列表
     src/prompt.rs      Windows 风格彩色提示符
-    src/picker.rs      fish 风格多列补全 pager（白底选中，方向键/Tab，字母筛选）
+    src/picker.rs      fish 风格多列补全 pager（白底选中、输入行不变、方向键/Tab、Backspace/Delete）
     src/pathutil.rs    Windows 路径、cd 解析、补全辅助
     src/term.rs        Win32 控制台 VT/UTF-8/Ctrl 处理
     tests/cli.rs       端到端 CLI 测试
@@ -216,10 +229,13 @@
 
 - 无 MSYS 依赖：`dumpbin /dependents` 仅显示系统 DLL
 - 交互式 ConPTY 测试：提示符着色、分支显示、`git status` 彩色输出、`git log` pager、Tab 子命令/分支/路径补全、`git checkout` 后提示符分支切换、历史 ↑、Ctrl+C、管道、同行动态变量
-- Fish 风格多列 pager：通过终端屏幕模拟验证每行显示多个候选（20 个命令分两行，每行 14 个）、白底选中、灰色候选/灰色预览、←/→/↑/↓ 按行列选择、PageUp/PageDown、Shift+Tab 上一个、**Tab 完成并关闭 pager（不再选下一个）**、Enter 执行、Esc 回退、Ctrl+C 取消
-- 补全提示颜色：验证未选中的候选和命令行里的候选预览为 ANSI 灰色（`\x1b[90m`），历史 autosuggestion 也为灰色；用户原输入保持正常高亮
+- 空闲自动弹出：实测 `autocomplete: 0.6` 约 0.63s 后弹出；无 setting.yaml 默认约 2.03s；`autocomplete: 0` 不弹出；exe 旁的 setting.yaml 优先于当前目录
+- 多列 pager 与“输入不受影响”：自动弹出后命令行仍为 `git c`、光标在输入行末尾；方向键只移动白底选中项；继续输入 `h` 变为 `git ch` 并刷新候选；`Backspace`/`Delete` 删除实际字符；`Enter`（Tab 前）执行原文 `echo al` 输出 `al`；`Esc` 关闭后保持输入且空闲不会立刻再弹
+- pager 接受与手动 Tab：自动弹出 → `→` 选 zgeo01 → `Tab` 后行变为 `zgeo01` 并关闭，随后 `Enter` 执行得到 `RAN-ZGEO01`；手动 Tab 立即打开同样不改变输入行；单候选 Tab 直接补全；自动弹出 1 个候选时也能 Tab 接受；编辑到 0 个候选时自动关闭 pager
+- 多列/颜色：20 个候选分两行（第一行 14 个），选中项白底，未选中候选和历史 autosuggestion 为 `\x1b[90m` 灰色；提示符分支为绿色
+- 右键/右方向键补全：验证灰色历史建议按 → 和 Ctrl+F 接受并执行；无建议时右方向键仍用于移动光标
+- 补全提示颜色：验证未选中的候选和历史 autosuggestion 为 ANSI 灰色（`\x1b[90m`），选中项白底黑字；用户原输入保持正常高亮且不被候选预览替换
 - 右键/右方向键补全：验证灰色历史建议按 → 和 Ctrl+F 接受并执行；无建议时右方向键仍用于移动光标；分支提示符为绿色（不再用洋红/红色）
-- 边输入边筛选：验证 Tab 后继续输入字母会从记住的位置重新生成并刷新列表（不会追加到已补全候选）、方向键/Shift+Tab 在筛选结果中选候选、Backspace 删除到 0 匹配再恢复、空格接受后继续输入参数并执行、Esc 保留已输入字母并恢复原光标位置（含 `git c --help` 这种行中间补全）
 - Git 工作流：在临时仓库中通过 fish-native 完成 `git add`、`git commit`、`git log`、`git branch`，并验证 `git switch` 后的提示符
 - 路径：`C:\...`、`C:/...`、带引号含空格路径、未加引号的 cd 含空格路径、`d:` / `D:` / `d:\` 盘符切换
 - 外部命令按 PATH + PATHEXT 查找：`npm` 这类只有 `.cmd`/`.bat` 的命令可直接运行（CLI 测试覆盖）；命令补全列表中的 .cmd 候选可直接回车执行
@@ -233,5 +249,5 @@
 - 没有后台作业控制（`&` 当作命令分隔符，不启动后台任务）
 - `ls` 是简化版；`-l` 时间显示为 UTC，无符号链接目标显示
 - 不支持通配符展开（交由具体 Windows 外部命令处理）和 `~user` 形式
-- Tab 补全 pager 用方向键（以及 Shift+Tab）选候选，Tab 完成补全；支持 PageUp/PageDown、字母筛选、Backspace、空格、Enter/Esc；单候选时仍走普通补全
+- Tab/自动补全 pager 用方向键（以及 Shift+Tab）选候选，Tab 完成补全；输入、Backspace、Delete 始终编辑当前行（Tab 前不改输入）；支持 PageUp/PageDown、Enter/Esc；单候选时手动 Tab 仍走普通补全
 - 没有命令别名/自定义函数（内置命令固定为上面表格）
