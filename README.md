@@ -7,6 +7,13 @@
 - 平台：Windows x64（MSVC 工具链，静态 CRT，单文件约 1 MB）
 - 依赖：仅 Windows 系统 DLL（KERNEL32、USER32、advapi32、ntdll、api-ms-win-core-synch-l1-2-0、bcryptprimitives）；**不需要 msys-2.0.dll，也没有 Cygwin 运行时**
 
+## 下载
+
+- GitHub 仓库：<https://github.com/sarjet/fish-native>
+- [fish-native.exe](https://github.com/sarjet/fish-native/raw/native-win/fish-native.exe) — Windows x64 可直接运行
+- [fish-native-windows-x86_64.zip](https://github.com/sarjet/fish-native/raw/native-win/fish-native-windows-x86_64.zip) — 含 exe、setting.yaml、README、LICENSE
+- [Releases](https://github.com/sarjet/fish-native/releases) — exe 和 ZIP 也作为 Release 附件提供
+
 ## 快速开始
 
 在 `cmd.exe`、PowerShell、Windows Terminal 或 Alacritty 里运行：
